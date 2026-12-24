@@ -10,7 +10,7 @@
 // never be stale — a different version is a different URL. Without this split,
 // every deploy would also throw away the third-party bytes and the cache-first
 // win would evaporate exactly when the user reloads to get the new code.
-const SHELL_CACHE = 'finance-tracker-v67';
+const SHELL_CACHE = 'finance-tracker-v68';
 const VENDOR_CACHE = 'finance-tracker-vendor-v1';
 const KEEP = [SHELL_CACHE, VENDOR_CACHE];
 
@@ -222,7 +222,11 @@ self.addEventListener('fetch', event => {
   }
 
   if (url.origin === self.location.origin) {
-    if (url.pathname.includes('/vendor/')) {
+    if (url.pathname.endsWith('/data/boi-exchange-rates.json')) {
+      // Refreshed twice a week. Serving the cached copy first would price a recent
+      // purchase at last visit's rate; offline still gets the cached one.
+      event.respondWith(networkFirstWithTimeout(request, 6000));
+    } else if (url.pathname.includes('/vendor/')) {
       event.respondWith(cacheFirst(request, VENDOR_CACHE));
     } else {
       event.respondWith(staleWhileRevalidate(request));

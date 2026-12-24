@@ -76,6 +76,11 @@ jobs:
       - name: Finance year selectors
         run: node tests/finance-year-selector.test.mjs
 
+      # Real capital-gains tax: the index and exchange rate that count under section 88,
+      # losses offsetting gains, and the published rates it reads.
+      - name: Real capital gains
+        run: node tests/real-capital-gains.test.mjs
+
       # The deploy gate itself: SHELL_CACHE bump enforcement plus the proof
       # that activating a worker deletes only this app's caches.
       - name: Deploy gate
