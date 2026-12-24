@@ -1,0 +1,38 @@
+name: Bank of Israel Exchange Rates
+
+# The tax screen looks up the representative rate on the day a security was bought. Twice a
+# week is enough: a purchase newer than the file uses the last published rate, and the screen
+# says so. The script refuses a short or implausible answer, and a run with nothing new
+# commits nothing.
+on:
+  schedule:
+    - cron: '0 6 * * 0'
+    - cron: '0 6 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Fetch the published rates
+        run: node tools/fetch-boi-fx.mjs
+      - name: Verify the tax calculation still passes with them
+        run: node tests/real-capital-gains.test.mjs
+      - name: Commit new rates
+        run: |
+          if git diff --quiet -- data/boi-exchange-rates.json; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/boi-exchange-rates.json
+          git commit -m "Refresh the Bank of Israel exchange rates"
+          git push

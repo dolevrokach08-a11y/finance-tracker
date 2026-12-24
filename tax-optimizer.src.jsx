@@ -553,8 +553,8 @@ function extractNet(text, grossHint) {
 
 // ==================== CPI TAX SIMULATOR HELPERS ====================
 
-const CPI_CACHE_KEY = 'cpi_data_v4';
-const CPI_CACHE_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days
+const CPI_CACHE_KEY = 'cpi_data_v5';
+const CPI_RETRY_MS = 6 * 60 * 60 * 1000; // how soon to ask again for an index that is late
 const CF_WORKER_BASE = window.FTData.WORKER_BASE;
 
 // שיעורי אינפלציה שנתיים ידועים לישראל (מקור: הלמ"ס / בנק ישראל)
@@ -586,68 +586,78 @@ function buildStaticCPIMap() {
   return map;
 }
 
-async function fetchCPIMap() {
-  // 1. בדוק cache ב-localStorage
-  try {
-    const cached = localStorage.getItem(CPI_CACHE_KEY);
-    if (cached) {
-      const { entries, fetchedAt, source } = JSON.parse(cached);
-      if (Date.now() - fetchedAt < CPI_CACHE_TTL) return new Map(entries);
-    }
-  } catch(e) {}
+// The month whose index was the last one published before the given day. CBS publishes a
+// month's index on the 15th of the next one, in the evening, so it counts from the 16th.
+function publishedCPIKey(day) {
+  const [y, m, d] = day.split('-').map(Number);
+  const back = d > 15 ? 1 : 2;
+  const t = new Date(Date.UTC(y, m - 1 - back, 1));
+  return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}`;
+}
 
-  // 2. נסה ישירות מ-CBS (יש להם CORS פתוח לדפדפן, אבל בלוקקים את ה-Worker)
+// Returns { map, source }. The cache lives until the next index is due, not for a fixed
+// 30 days: that hid a new index for weeks. The estimate at the bottom is never cached, so
+// one failed request no longer turns into a month of estimated figures.
+async function fetchCPIMap() {
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem(CPI_CACHE_KEY)); } catch(e) {}
+  const cachedResult = () => ({ map: new Map(cached.entries), source: cached.source });
+  if (cached?.entries?.length) {
+    const newest = cached.entries[cached.entries.length - 1][0];
+    if (newest >= publishedCPIKey(new Date().toISOString().slice(0, 10))) return cachedResult();
+    if (Date.now() - cached.fetchedAt < CPI_RETRY_MS) return cachedResult();
+  }
+  const keep = (map, source) => {
+    try { localStorage.setItem(CPI_CACHE_KEY, JSON.stringify({ entries: [...map], fetchedAt: Date.now(), source })); } catch(e) {}
+    return { map, source };
+  };
+
+  // 1. ישירות מהלמ"ס (CORS פתוח לדפדפן). 300 חודשים, מאז 2001
   try {
-    const resp = await fetch('https://api.cbs.gov.il/index/data/price?id=120010&format=json&lang=en',
+    const resp = await fetch('https://api.cbs.gov.il/index/data/price?id=120010&format=json&lang=en&PageSize=300',
       { signal: AbortSignal.timeout(8000) });
     if (resp.ok) {
-      const data = await resp.json();
-      const map = parseCBSCPIData(data);
-      if (map.size > 50) {
-        try { localStorage.setItem(CPI_CACHE_KEY, JSON.stringify({ entries: [...map], fetchedAt: Date.now(), source: 'cbs' })); } catch(e) {}
-        return map;
-      }
+      const map = parseCBSCPIData(await resp.json());
+      if (map.size > 50) return keep(map, 'cbs');
     }
   } catch(e) { /* נפל — נסה דרך Worker */ }
 
-  // 3. גיבוי דרך Worker (ייתכן שייכשל - CBS חוסם את CF)
+  // 2. גיבוי דרך Worker (ייתכן שייכשל - CBS חוסם את CF)
   try {
     const resp = await fetch(`${CF_WORKER_BASE}/cpi`, { signal: AbortSignal.timeout(8000) });
     if (resp.ok) {
       const data = await resp.json();
-      if (!data?.error) {
-        const map = parseCBSCPIData(data);
-        if (map.size > 50) {
-          try { localStorage.setItem(CPI_CACHE_KEY, JSON.stringify({ entries: [...map], fetchedAt: Date.now(), source: 'cbs-worker' })); } catch(e) {}
-          return map;
-        }
-      }
+      const map = data?.error ? new Map() : parseCBSCPIData(data);
+      if (map.size > 50) return keep(map, 'cbs-worker');
     }
   } catch(e) {}
 
-  // 4. fallback: נתונים מובנים מאינפלציה שנתית ידועה
-  const map = buildStaticCPIMap();
-  try { localStorage.setItem(CPI_CACHE_KEY, JSON.stringify({ entries: [...map], fetchedAt: Date.now(), source: 'static' })); } catch(e) {}
-  return map;
+  // 3. מדד אמיתי שמור, גם אם חסר בו החודש האחרון, עדיף על הערכה
+  if (cached?.entries?.length) return cachedResult();
+  return { map: buildStaticCPIMap(), source: 'static' };
 }
 
-// Parses the actual CBS API response. The API publishes monthly CPI with periodic re-basing
-// (every 2 years CBS rebases to a new "Average YYYY = 100"). To produce a CONSISTENT index,
-// we chain the published monthly percent change (`item.percent`) from the earliest available
-// month forward — this gives a single base regardless of how many re-bases occurred.
+// Parses the CBS API response into one continuous index. CBS re-bases every two years, so
+// the published values are used within a base, where they are exact, and the published
+// monthly percent only to step across a re-base. Chaining the percent for every month, as
+// this did before, accumulates its rounding.
 function parseCBSCPIData(data) {
   const map = new Map();
-  // Modern shape: { month: [{ date: [{year, month, percent, currBase: { value }, ...}, ...] }] }
+  // Modern shape: { month: [{ date: [{year, month, percent, currBase: { baseDesc, value }}, ...] }] }
   const rawDates = data?.month?.[0]?.date;
   if (Array.isArray(rawDates) && rawDates.length > 0) {
-    // Sort ascending by year-month
     const sorted = [...rawDates].sort((a,b) => (a.year - b.year) || (a.month - b.month));
-    let value = 100;  // anchor; actual ratio between dates is what matters for indexation
+    let value = 100;  // anchor; only the ratio between months matters
+    let prev = null;
     for (const item of sorted) {
-      const pct = Number(item.percent ?? 0);
-      value = value * (1 + pct / 100);
-      const key = `${item.year}-${String(item.month).padStart(2,'0')}`;
-      map.set(key, parseFloat(value.toFixed(4)));
+      const now = item.currBase, was = prev?.currBase;
+      if (prev) {
+        value *= now?.value > 0 && was?.value > 0 && now.baseDesc === was.baseDesc
+          ? now.value / was.value
+          : 1 + Number(item.percent ?? 0) / 100;
+      }
+      map.set(`${item.year}-${String(item.month).padStart(2,'0')}`, parseFloat(value.toFixed(4)));
+      prev = item;
     }
     return map;
   }
@@ -673,11 +683,13 @@ function parseCBSCPIData(data) {
   return map;
 }
 
-function getCPIForDate(isoDateStr, cpiMap) {
-  if (!isoDateStr || !cpiMap) return null;
-  const d = new Date(isoDateStr);
-  const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  return cpiMap.get(key) ?? null;
+// Section 88: the index that counts on a day is the last one published before it.
+// A day newer than the data gets the newest index; one older than the data gets null.
+function getCPIForDate(day, cpiMap) {
+  if (!day || !cpiMap?.size) return null;
+  const key = publishedCPIKey(day);
+  const latest = getLatestCPI(cpiMap);
+  return key > latest.key ? latest.value : (cpiMap.get(key) ?? null);
 }
 
 function getLatestCPI(cpiMap) {
@@ -687,83 +699,38 @@ function getLatestCPI(cpiMap) {
 }
 
 // ==================== FX (Currency) HISTORY HELPERS ====================
-// Monthly VWAP (volume-weighted average) for USD/ILS and EUR/ILS.
-// Source: Massive Market Data (C:USDILS, C:EURILS) for 2024-04+; BoI yearly avgs for older.
-// Used to compute "real" capital gain on foreign-currency assets per Israeli Tax Ord. §88
-// (the "lower of the two" rule: tax on min(nominal NIS gain, FCY gain × sale-rate)).
-
-const FX_CACHE_KEY = 'fx_data_v1';
-const FX_CACHE_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days
-
-const FX_MONTHLY_VWAP = {
-  // === Yearly approximations (BoI averages) for legacy lots pre-Massive data ===
-  '2010-01': { USD: 3.74, EUR: 4.95 }, '2011-01': { USD: 3.58, EUR: 4.98 },
-  '2012-01': { USD: 3.86, EUR: 4.96 }, '2013-01': { USD: 3.61, EUR: 4.79 },
-  '2014-01': { USD: 3.58, EUR: 4.75 }, '2015-01': { USD: 3.89, EUR: 4.32 },
-  '2016-01': { USD: 3.84, EUR: 4.25 }, '2017-01': { USD: 3.59, EUR: 4.05 },
-  '2018-01': { USD: 3.59, EUR: 4.24 }, '2019-01': { USD: 3.56, EUR: 3.99 },
-  '2020-01': { USD: 3.44, EUR: 3.93 }, '2021-01': { USD: 3.23, EUR: 3.83 },
-  '2022-01': { USD: 3.36, EUR: 3.54 }, '2023-01': { USD: 3.69, EUR: 3.99 },
-  '2024-01': { USD: 3.65, EUR: 3.99 }, '2024-02': { USD: 3.62, EUR: 3.91 },
-  '2024-03': { USD: 3.65, EUR: 3.97 },
-  // === Massive Market Data: monthly VWAP, 2024-04 → present ===
-  '2024-04': { USD: 3.7451, EUR: 4.0133 }, '2024-05': { USD: 3.7028, EUR: 3.9985 },
-  '2024-06': { USD: 3.7223, EUR: 4.0032 }, '2024-07': { USD: 3.6768, EUR: 3.9860 },
-  '2024-08': { USD: 3.7296, EUR: 4.1015 }, '2024-09': { USD: 3.7308, EUR: 4.1415 },
-  '2024-10': { USD: 3.7583, EUR: 4.0939 }, '2024-11': { USD: 3.7183, EUR: 3.9500 },
-  '2024-12': { USD: 3.6172, EUR: 3.7858 }, '2025-01': { USD: 3.6135, EUR: 3.7393 },
-  '2025-02': { USD: 3.5673, EUR: 3.7111 }, '2025-03': { USD: 3.6543, EUR: 3.9459 },
-  '2025-04': { USD: 3.6976, EUR: 4.1320 }, '2025-05': { USD: 3.5634, EUR: 4.0096 },
-  '2025-06': { USD: 3.4799, EUR: 3.9935 }, '2025-07': { USD: 3.3508, EUR: 3.9074 },
-  '2025-08': { USD: 3.3753, EUR: 3.9606 }, '2025-09': { USD: 3.3403, EUR: 3.8170 },
-  '2025-10': { USD: 3.2812, EUR: 3.8170 }, '2025-11': { USD: 3.2543, EUR: 3.7609 },
-  '2025-12': { USD: 3.2159, EUR: 3.7652 }, '2026-01': { USD: 3.1434, EUR: 3.6906 },
-  '2026-02': { USD: 3.1014, EUR: 3.6676 }, '2026-03': { USD: 3.1126, EUR: 3.5985 },
-  '2026-04': { USD: 3.0305, EUR: 3.5509 }
-};
-
-function buildStaticFXMap() {
-  return new Map(Object.entries(FX_MONTHLY_VWAP));
-}
+// The Bank of Israel's representative rate for every day, from data/boi-exchange-rates.json
+// (tools/fetch-boi-fx.mjs, refreshed by a workflow). For a security priced in foreign
+// currency the exchange rate takes the index's place under section 88.
 
 async function fetchFXMap() {
-  // Currently returns the embedded static map. Cache layer kept for future API integration.
-  try {
-    const cached = localStorage.getItem(FX_CACHE_KEY);
-    if (cached) {
-      const { entries, fetchedAt } = JSON.parse(cached);
-      if (Date.now() - fetchedAt < FX_CACHE_TTL) return new Map(entries);
-    }
-  } catch (e) {}
-  const map = buildStaticFXMap();
-  try { localStorage.setItem(FX_CACHE_KEY, JSON.stringify({ entries: [...map], fetchedAt: Date.now(), source: 'static-massive' })); } catch (e) {}
-  return map;
+  const load = async () => {
+    const resp = await fetch('data/boi-exchange-rates.json', { signal: AbortSignal.timeout(15000) });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const { currencies, days } = await resp.json();
+    return new Map(days.map(([day, ...rates]) => [day, Object.fromEntries(currencies.map((c, i) => [c, rates[i]]))]));
+  };
+  try { return await load(); }
+  catch (e) {
+    // No rates means no foreign holdings in the result, and the screen says which.
+    console.warn('Exchange rates did not load:', e?.message);
+    return new Map();
+  }
 }
 
-// Returns the FX rate (foreign currency → ILS) for a given date and currency.
-// Falls back to closest earlier month, or earliest available month if requested date is too old.
-function getFXForDate(isoDateStr, fxMap, currency) {
-  if (!currency || currency === 'ILS') return 1;
-  if (!isoDateStr || !fxMap) return null;
-  const d = new Date(isoDateStr);
-  const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  const exact = fxMap.get(key)?.[currency];
-  if (exact) return exact;
-  const keys = [...fxMap.keys()].sort();
-  if (keys.length === 0) return null;
-  // Latest key ≤ requested
-  for (let i = keys.length - 1; i >= 0; i--) {
-    if (keys[i] <= key) {
-      const v = fxMap.get(keys[i])?.[currency];
-      if (v) return v;
-    }
+const addDays = (day, n) => new Date(Date.parse(day) + n * 86400000).toISOString().slice(0, 10);
+
+// The representative rate on a day, or the last one before it (weekends, holidays).
+// Returns { rate, asOf }, or null when the series does not reach that far back.
+function getFXForDate(day, fxMap, currency) {
+  if (!fxMap?.size) return null;
+  for (let i = 0; i <= 14; i++) {
+    const asOf = addDays(day, -i), rate = Number(fxMap.get(asOf)?.[currency]);
+    if (rate > 0) return { rate, asOf };
   }
-  // Else earliest available (requested date is before our data)
-  for (let i = 0; i < keys.length; i++) {
-    const v = fxMap.get(keys[i])?.[currency];
-    if (v) return v;
-  }
-  return null;
+  const newest = [...fxMap.keys()].sort().pop();
+  const rate = Number(fxMap.get(newest)?.[currency]);
+  return day > newest && rate > 0 ? { rate, asOf: newest } : null;
 }
 
 // Today's rate for a currency, and where it came from.
@@ -775,8 +742,8 @@ function getFXForDate(isoDateStr, fxMap, currency) {
 // the tax silently: there is no way to tell a made-up rate from a real one by looking.
 //
 // fxMap is already fetched for the historical cost basis, so a real dated rate for the
-// same currencies is available at no extra cost. It is monthly and therefore lags, which
-// is why the month it came from is returned with it and shown on screen. When there is
+// same currencies is available at no extra cost. It can lag by a few days, which is why
+// the day it came from is returned with it and shown on screen. When there is
 // no rate at all the answer is null and the caller drops the holding — a tax figure
 // nobody can check is worse than an admitted gap.
 function currentFX(currency, currentRates, fxMap) {
@@ -846,6 +813,14 @@ function getRemainingLots(purchases, sales, symbol) {
   return lots.filter(l => l.remaining > 0.0001);
 }
 
+// Section 88: the real gain is the gain less its inflationary part, which is how much the
+// index raised the cost. A falling index raises nothing, and indexing never creates or
+// deepens a loss.
+function realGain(proceeds, cost, indexRatio) {
+  const gain = proceeds - cost;
+  return gain <= 0 ? gain : Math.max(0, gain - Math.max(0, cost * (indexRatio - 1)));
+}
+
 function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
   const currentPrice = Number(holding.currentPrice || 0);
   const currency = holding.currency || 'ILS';
@@ -854,6 +829,8 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
   // Which rate each currency here was priced with, so the caller can say so, and which
   // had none at all, so the caller can drop the holding instead of showing a number.
   const fxUsed = new Map(), fxMissing = new Set();
+  // Purchases the data does not cover: newer than the last rate, or older than the index.
+  const fxLate = new Set(); let cpiMissing = false;
   const fxAt = cur => {
     const { rate, source } = currentFX(cur, currentRates, fxMap);
     if (rate === null) { fxMissing.add(cur); return null; }
@@ -862,8 +839,8 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
     return rate;
   };
 
-  let totalGainFlat = 0, totalGainReal = 0, unrealizedGain = 0;
-  let adjustmentType = currency === 'ILS' ? (holding.isCPIIndexed ? 'cpi' : 'none') : 'fx';
+  let totalGainFlat = 0, totalGainReal = 0;
+  const adjustmentType = currency === 'ILS' ? (holding.isCPIIndexed ? 'cpi' : 'none') : 'fx';
 
   const fallbackCost = Number(holding.costBasis || 0);  // עלות ממוצעת ללוטים חסרי price
 
@@ -876,76 +853,52 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
     const lotPrice = Number(lot.price) > 0 ? Number(lot.price) : fallbackCost;
     const sharesUsed = lot.remaining;
     if (lotPrice === 0 || sharesUsed <= 0) continue;
+    const day = /^\d{4}-\d{2}-\d{2}/.test(lot.date) ? String(lot.date).slice(0, 10) : null;
 
-    // Sale rate (today): for foreign currency → use current rate. For ILS → 1.
-    const lotFxSell = fxAt(lotCurrency);
-    if (lotFxSell === null) continue;  // the caller drops the whole holding; see fxMissing
-    // Buy rate (historical): for foreign currency → look up at purchase date. For ILS → 1.
-    const lotFxBuy  = lotCurrency === 'ILS' ? 1 : (getFXForDate(lot.date, fxMap, lotCurrency) ?? lotFxSell);
+    const fxSell = fxAt(lotCurrency);
+    if (fxSell === null) continue;  // the caller drops the whole holding; see fxMissing
+    const proceeds = currentPrice * fxSell * sharesUsed;
 
-    // ── Track A: real nominal NIS (legal nominal per §88) — uses HISTORICAL FX for cost ──
-    const costNIS_historical = lotPrice * lotFxBuy * sharesUsed;
-    const proceedsNIS         = currentPrice * lotFxSell * sharesUsed;
-    const realNominalGainNIS  = proceedsNIS - costNIS_historical;
+    // The broker-style gain, as the portfolio page shows it: today's rate on both sides.
+    totalGainFlat += (currentPrice - lotPrice) * fxSell * sharesUsed;
 
-    // ── Track B: "naive" / Excellence-style — uses CURRENT FX for both buy and sell ──
-    // Equivalent to: (currentPrice - lotPrice) × shares × lotFxSell
-    // This matches how the portfolio app displays unrealized P&L.
-    const naiveGainNIS = (currentPrice - lotPrice) * sharesUsed * lotFxSell;
-
-    // The unrealized P&L shown in the portfolio uses current FX (Track B), so we mirror that:
-    unrealizedGain += naiveGainNIS;
-    // The "flat 25%" we compare against is the Excellence-style naive calc (Track B):
-    totalGainFlat += naiveGainNIS;
-
-    let realGainLot;
-    if (lotCurrency === 'ILS') {
-      // === ILS asset: CPI adjustment if marked, otherwise nominal ===
-      // For ILS, Track A === Track B === naive (no FX involved).
-      if (holding.isCPIIndexed) {
-        const cpiPurchase = getCPIForDate(lot.date, cpiMap);
-        if (cpiPurchase && latest?.value) {
-          const adjustedCostNIS = lotPrice * (latest.value / cpiPurchase) * sharesUsed;
-          const cpiAdjGain = proceedsNIS - adjustedCostNIS;
-          // ס' 88: הצמדה לא יוצרת/מגדילה הפסד
-          realGainLot = naiveGainNIS < 0 ? naiveGainNIS : Math.max(0, cpiAdjGain);
-        } else {
-          realGainLot = naiveGainNIS;
-        }
-      } else {
-        realGainLot = naiveGainNIS;
-      }
-    } else {
-      // === Foreign currency: "Lower of the two" rule (§88) ===
-      // Real tax base = min(Track A: real nominal w/ historical FX, Track B: naive at current FX)
-      // - Loss in NIS at historical FX → recognized loss
-      // - "Illusion" gain (positive NIS at current FX but FCY went down) → tax 0, no loss
-      if (realNominalGainNIS <= 0) {
-        realGainLot = realNominalGainNIS;  // loss recognized at historical-FX nominal
-      } else if (naiveGainNIS <= 0) {
-        realGainLot = 0;                   // FCY went down → no taxable gain, no loss
-      } else {
-        realGainLot = Math.min(realNominalGainNIS, naiveGainNIS);
-      }
+    // A lot with no date cannot be indexed, so its cost stays as it is.
+    let fxBuy = fxSell, indexRatio = 1;
+    if (day && lotCurrency !== 'ILS') {
+      const bought = getFXForDate(day, fxMap, lotCurrency);
+      if (!bought) { fxMissing.add(lotCurrency); continue; }
+      if (addDays(bought.asOf, 5) < day) fxLate.add(lotCurrency);
+      fxBuy = bought.rate;
+      indexRatio = fxSell / fxBuy;
+    } else if (day && holding.isCPIIndexed) {
+      const bought = getCPIForDate(day, cpiMap);
+      if (bought) indexRatio = latest.value / bought;
+      else cpiMissing = true;
     }
-    totalGainReal += realGainLot;
+    totalGainReal += realGain(proceeds, lotPrice * fxBuy * sharesUsed, indexRatio);
   }
 
-  // קיזוז רווחים והפסדים בתוך הנייר, ואז max(0, ...) לפני 25%
-  const flatTax = Math.max(0, totalGainFlat) * 0.25;
-  const realTax = Math.max(0, totalGainReal) * 0.25;
-
   return {
-    flatTax: Math.round(flatTax),
-    cpiAdjTax: Math.round(realTax),  // kept name for backward compat with UI
-    realTax: Math.round(realTax),
+    // Signed and unrounded: a loss here offsets gains elsewhere, so the totals are the
+    // caller's to take.
+    flatGain: totalGainFlat,
+    realGain: totalGainReal,
     adjustmentType,                  // 'cpi' | 'fx' | 'none' — for UI badge
-    savings: Math.round(Math.max(0, flatTax - realTax)),
-    unrealizedGain: Math.round(unrealizedGain),
     lotsFromHistory: remainingLots.length > 0,
+    cpiMissing,
     fxMissing: [...fxMissing],
+    fxLate: [...fxLate],
     fxSources: [...fxUsed.entries()]
   };
+}
+
+// 25% on the net of everything sold. Losses offset gains (section 92), and a net loss owes
+// nothing. Each row carries its signed share, so the column adds up to the total.
+const CAPITAL_GAINS_RATE = 0.25;
+function totalSimulatedTax(rows) {
+  const net = key => Math.max(0, rows.reduce((sum, r) => sum + r[key], 0)) * CAPITAL_GAINS_RATE;
+  const flat = Math.round(net('flatGain')), real = Math.round(net('realGain'));
+  return { flat, real, savings: flat - real };
 }
 
 // ====================================================================
@@ -1086,7 +1039,7 @@ function App() {
     setCpiLoading(true);
     setCpiError('');
     try {
-      const [cpiMap, fxMap] = await Promise.all([fetchCPIMap(), fetchFXMap()]);
+      const [{ map: cpiMap, source: dataSource }, fxMap] = await Promise.all([fetchCPIMap(), fetchFXMap()]);
 
       // Firebase נטען? אם לא — fallback ל-localStorage (מקור האמת המקומי)
       let holdings  = window.__portfolioHoldings;
@@ -1126,7 +1079,7 @@ function App() {
       const priced = holdings
         .map(h => {
           const lots = getRemainingLots(purchases, sales, h.symbol);
-          const { flatTax, cpiAdjTax, savings, unrealizedGain, lotsFromHistory, adjustmentType, fxMissing, fxSources } =
+          const { flatGain, realGain, lotsFromHistory, adjustmentType, cpiMissing, fxMissing, fxLate, fxSources } =
             calcSimulatedTax(h, lots, cpiMap, fxMap, rates);
           const own = currentFX(h.currency, rates, fxMap);
           const totalValueILS = own.rate === null ? 0
@@ -1135,7 +1088,7 @@ function App() {
           const sources = [...(fxSources || []), ...(own.source && own.source !== 'ils' ? [[h.currency, own.source]] : [])];
           return { symbol: h.symbol, isCPIIndexed: !!h.isCPIIndexed, currency: h.currency,
             adjustmentType: adjustmentType || 'none',
-            flatTax, cpiAdjTax, savings, unrealizedGain: unrealizedGain ?? 0, totalValueILS: Math.round(totalValueILS), lotsFromHistory,
+            flatGain, realGain, cpiMissing, fxLate, totalValueILS: Math.round(totalValueILS), lotsFromHistory,
             fxMissing: missing, fxSources: sources };
         });
 
@@ -1147,24 +1100,20 @@ function App() {
 
       const rows = priced
         .filter(r => r.fxMissing.length === 0)
-        .filter(r => r.flatTax > 0 || r.cpiAdjTax > 0);
+        .filter(r => Math.round(r.flatGain) !== 0 || Math.round(r.realGain) !== 0);
 
       const latest = getLatestCPI(cpiMap);
-      // בדוק מקור הנתונים מה-cache
-      let dataSource = 'static';
-      try { dataSource = JSON.parse(localStorage.getItem(CPI_CACHE_KEY) || '{}').source || 'static'; } catch(e) {}
-      // FX latest month
       const fxKeys = [...fxMap.keys()].sort();
       const latestFXKey = fxKeys[fxKeys.length - 1] || '';
       setCpiSim({
         rows,
-        totalFlat:    rows.reduce((s, r) => s + r.flatTax, 0),
-        totalCPI:     rows.reduce((s, r) => s + r.cpiAdjTax, 0),
-        totalSavings: rows.reduce((s, r) => s + r.savings, 0),
+        totals: totalSimulatedTax(rows),
         latestCPIDate: latest?.key || '',
         latestFXDate:  latestFXKey,
         fxMissing,
         fxStale,
+        fxLate: [...new Set(rows.flatMap(r => r.fxLate))],
+        cpiMissing: rows.filter(r => r.cpiMissing).map(r => r.symbol),
         dataSource
       });
     } catch(e) {
@@ -1559,6 +1508,12 @@ function App() {
   }, [fM, mM, children, stl, jnt, cg, taxParams]);
 
   const fm = n => n.toLocaleString("he-IL");
+  // Isolated left-to-right, so a minus or plus stays in front of its number.
+  const shekels = (n, signed) => {
+    const v = Math.round(n) || 0;
+    return <bdi dir="ltr">{(v < 0 ? '-' : signed && v > 0 ? '+' : '') + Math.abs(v).toLocaleString('en-US')} ₪</bdi>;
+  };
+  const savingColor = n => Math.round(n) > 0 ? "#5ab85a" : Math.round(n) < 0 ? "#e07070" : "hsl(215, 12%, 52%)";
 
   return (
     <div className="tax-os" data-tax-workspace={workspace} style={{ minHeight: "100vh", color: "hsl(210, 20%, 92%)", padding: 0 }}>
@@ -2209,13 +2164,13 @@ function App() {
             <h2 className="tax-panel__title" style={{ fontSize: 15, fontWeight: 700, color: "hsl(210, 70%, 65%)", margin: 0 }}>📊 מס רווחי הון ריאלי (מדד / שער חליפין)</h2>
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
               {cpiSim?.latestCPIDate && (
-                <span style={{ fontSize: 11, color: cpiSim.dataSource === 'cbs' ? "#5ab85a" : "hsl(215, 12%, 52%)", title: cpiSim.dataSource === 'cbs' ? 'נתוני הלמ"ס בזמן אמת' : 'הערכה על בסיס אינפלציה שנתית' }}>
-                  {cpiSim.dataSource === 'cbs' ? '✓ מדד הלמ"ס' : '~מדד משוער'} עד {cpiSim.latestCPIDate}
+                <span style={{ fontSize: 11, color: cpiSim.dataSource !== 'static' ? "#5ab85a" : "hsl(215, 12%, 52%)", title: cpiSim.dataSource !== 'static' ? 'נתוני הלמ"ס בזמן אמת' : 'הערכה על בסיס אינפלציה שנתית' }}>
+                  {cpiSim.dataSource !== 'static' ? '✓ מדד הלמ"ס' : '~מדד משוער'} עד {cpiSim.latestCPIDate}
                 </span>
               )}
               {cpiSim?.latestFXDate && (
-                <span style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", title: "שערי חליפין מ-Massive Market Data" }}>
-                  💱 FX עד {cpiSim.latestFXDate}
+                <span style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", title: "שערים יציגים, בנק ישראל" }}>
+                  💱 שער יציג עד <bdi dir="ltr">{cpiSim.latestFXDate}</bdi>
                 </span>
               )}
               <button
@@ -2230,11 +2185,11 @@ function App() {
           </div>
 
           <p style={{ fontSize: 12, color: "hsl(215, 12%, 52%)", margin: "0 0 12px", lineHeight: 1.6 }}>
-            מחשב את מס רווחי ההון הריאלי בהשוואה לחישוב הפשוט של 25% (כגון אקסלנס). הסימולציה מבוססת על מכירה היפותטית במחיר הנוכחי.
+            מחשב את מס רווחי ההון הריאלי בהשוואה לחישוב הפשוט של 25% (כגון אקסלנס). הסימולציה מניחה מכירה של כל התיק במחיר הנוכחי, והפסדים מקוזזים מהרווחים.
             <br/>
-            <span style={{ color: "#5ab85a" }}>● ניירות בש"ח</span> — סמן "מוצמד למדד" <a href="portfolio.html" style={{ color: "hsl(210,70%,65%)" }}>בדף הפורטפוליו</a> כדי להחיל הצמדה ל-CPI (אג"ח צמודות, חלק מהקרנות).
+            <span style={{ color: "#5ab85a" }}>● ניירות בש"ח</span> — סמן "מוצמד למדד" <a href="portfolio.html" style={{ color: "hsl(210,70%,65%)" }}>בדף הפורטפוליו</a> כדי לנכות את עליית המדד מהרווח: מניות, קרנות ואג"ח צמודות. אג"ח שאינה צמודה ממוסה ב-15% על כל הרווח, וזה לא מחושב כאן.
             <br/>
-            <span style={{ color: "hsl(210,70%,65%)" }}>● ניירות במט"ח (USD/EUR)</span> — מקבלים אוטומטית הצמדה לשער החליפין לפי סעיף 88 לפקודה (כלל "הנמוך מהשניים"). אין צורך בסימון.
+            <span style={{ color: "hsl(210,70%,65%)" }}>● ניירות במט"ח (USD/EUR)</span> — מקבלים אוטומטית הצמדה לשער החליפין לפי סעיף 88 לפקודה, לפי השער היציג של יום הקנייה. אין צורך בסימון.
           </p>
 
           {cpiError && (
@@ -2251,13 +2206,20 @@ function App() {
 
           {cpiSim?.fxStale?.length > 0 && (
             <div style={{ padding: "10px 14px", borderRadius: 8, background: "rgba(200,160,80,0.1)", border: "1px solid rgba(200,160,80,0.25)", color: "#c8a060", fontSize: 12, marginBottom: 12 }}>
-              💱 אין שער עדכני; חושב לפי השער החודשי האחרון — {cpiSim.fxStale.map(f => `${f.currency} מ-${f.asOf}`).join(', ')}.
+              💱 אין שער עדכני; חושב לפי השער היציג האחרון — {cpiSim.fxStale.map(f => `${f.currency} מ-${f.asOf}`).join(', ')}.
+            </div>
+          )}
+
+          {(cpiSim?.fxLate?.length > 0 || cpiSim?.cpiMissing?.length > 0) && (
+            <div style={{ padding: "10px 14px", borderRadius: 8, background: "rgba(200,160,80,0.1)", border: "1px solid rgba(200,160,80,0.25)", color: "#c8a060", fontSize: 12, marginBottom: 12 }}>
+              {cpiSim.fxLate.length > 0 && <div>יש קניות ב-{cpiSim.fxLate.join(', ')} שחדשות מהשער היציג השמור. הן חושבו לפי השער האחרון שיש.</div>}
+              {cpiSim.cpiMissing.length > 0 && <div>יש קניות ישנות מנתוני המדד, והן חושבו בלי הצמדה: {cpiSim.cpiMissing.join(', ')}.</div>}
             </div>
           )}
 
           {cpiSim && cpiSim.rows.length === 0 && (
             <div style={{ padding: "10px 14px", borderRadius: 8, background: "rgba(200,160,80,0.1)", border: "1px solid rgba(200,160,80,0.25)", color: "#c8a060", fontSize: 12 }}>
-              אין רווחים חיוביים להצגה — ייתכן שמחירי הניירות לא עודכנו, או שאין רווחים לא ממומשים.
+              אין רווחים או הפסדים להצגה. ייתכן שמחירי הניירות לא עודכנו.
             </div>
           )}
 
@@ -2267,15 +2229,15 @@ function App() {
               <div className="tax-cpi-summary" style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, marginBottom: 14 }}>
                 <div className="tax-cpi-metric tax-cpi-metric--flat" style={{ padding: 12, borderRadius: 10, background: "rgba(200,80,80,0.08)", border: "1px solid rgba(200,80,80,0.2)", textAlign: "center" }}>
                   <div style={{ fontSize: 11, color: "#8a8aaa", marginBottom: 4 }}>מס לפי אקסלנס (25%)</div>
-                  <div style={{ fontSize: 20, fontWeight: 800, color: "#e07070" }}>{fm(cpiSim.totalFlat)} ₪</div>
+                  <div style={{ fontSize: 20, fontWeight: 800, color: "#e07070" }}>{shekels(cpiSim.totals.flat)}</div>
                 </div>
                 <div className="tax-cpi-metric tax-cpi-metric--real" style={{ padding: 12, borderRadius: 10, background: "rgba(100,180,255,0.06)", border: "1px solid rgba(100,180,255,0.2)", textAlign: "center" }}>
                   <div style={{ fontSize: 11, color: "#8a8aaa", marginBottom: 4 }}>מס ריאלי (מדד + FX)</div>
-                  <div style={{ fontSize: 20, fontWeight: 800, color: "hsl(210,70%,65%)" }}>{fm(cpiSim.totalCPI)} ₪</div>
+                  <div style={{ fontSize: 20, fontWeight: 800, color: "hsl(210,70%,65%)" }}>{shekels(cpiSim.totals.real)}</div>
                 </div>
                 <div className="tax-cpi-metric tax-cpi-metric--saving" style={{ padding: 12, borderRadius: 10, background: "rgba(76,175,80,0.08)", border: "1px solid rgba(76,175,80,0.25)", textAlign: "center" }}>
                   <div style={{ fontSize: 11, color: "#8a8aaa", marginBottom: 4 }}>חיסכון פוטנציאלי</div>
-                  <div style={{ fontSize: 20, fontWeight: 800, color: "#5ab85a" }}>+{fm(cpiSim.totalSavings)} ₪</div>
+                  <div style={{ fontSize: 20, fontWeight: 800, color: savingColor(cpiSim.totals.savings) }}>{shekels(cpiSim.totals.savings, true)}</div>
                 </div>
               </div>
 
@@ -2305,20 +2267,18 @@ function App() {
                                 ? <span style={{ color: "hsl(210,70%,65%)", fontWeight: 700, padding: "2px 6px", borderRadius: 4, background: "rgba(100,180,255,0.12)", fontSize: 10 }}>FX</span>
                                 : <span style={{ color: "#5a5a7a" }}>—</span>}
                           </td>
-                          <td style={{ padding: "7px 6px", textAlign: "center", color: row.unrealizedGain >= 0 ? "#5ab85a" : "#e07070" }}>
-                            {row.unrealizedGain >= 0 ? `+${fm(row.unrealizedGain)}` : fm(row.unrealizedGain)} ₪
-                          </td>
-                          <td style={{ padding: "7px 6px", textAlign: "center", color: "#e07070" }}>{fm(row.flatTax)} ₪</td>
-                          <td style={{ padding: "7px 6px", textAlign: "center", color: "hsl(210,70%,65%)" }}>{fm(row.cpiAdjTax)} ₪</td>
-                          <td style={{ padding: "7px 6px", textAlign: "center", fontWeight: row.savings > 0 ? 700 : 400, color: row.savings > 0 ? "#5ab85a" : "hsl(215, 12%, 52%)" }}>
-                            {row.savings > 0 ? `+${fm(row.savings)} ₪` : "—"}
+                          <td style={{ padding: "7px 6px", textAlign: "center", color: row.flatGain >= 0 ? "#5ab85a" : "#e07070" }}>{shekels(row.flatGain, true)}</td>
+                          <td style={{ padding: "7px 6px", textAlign: "center", color: "#e07070" }}>{shekels(row.flatGain * CAPITAL_GAINS_RATE)}</td>
+                          <td style={{ padding: "7px 6px", textAlign: "center", color: "hsl(210,70%,65%)" }}>{shekels(row.realGain * CAPITAL_GAINS_RATE)}</td>
+                          <td style={{ padding: "7px 6px", textAlign: "center", fontWeight: 700, color: savingColor((row.flatGain - row.realGain) * CAPITAL_GAINS_RATE) }}>
+                            {shekels((row.flatGain - row.realGain) * CAPITAL_GAINS_RATE, true)}
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                   <p style={{ fontSize: 11, color: "#5a5a7a", margin: "10px 0 0", lineHeight: 1.6 }}>
-                    * הסימולציה מניחה מכירה של כל הניירות במחיר הנוכחי. חישוב ה-CPI מבוסס על מדד הלמ"ס 120010. עדכן מחירים בדף הפורטפוליו לפני החישוב.
+                    * מס במינוס הוא הפסד שמקוזז מרווחים של ניירות אחרים. המדד הוא האחרון שפורסם לפני יום הקנייה (הלמ"ס, 120010), והשער הוא היציג של אותו יום (בנק ישראל). מס יסף לא נכלל. עדכן מחירים בדף הפורטפוליו לפני החישוב.
                     {cpiSim.rows.some(r => !r.lotsFromHistory) && " חלק מהניירות מחושבים לפי costBasis ממוצע (אין היסטוריית קניות מפורטת)."}
                   </p>
                 </div>

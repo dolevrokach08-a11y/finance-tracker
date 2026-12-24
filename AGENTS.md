@@ -318,6 +318,8 @@ node tests/splits.test.mjs
 node tests/ai-finance-context.test.mjs
 node tests/ai-proposals.test.mjs
 node tests/sale-tax.test.mjs
+node tests/real-capital-gains.test.mjs
+node tools/fetch-boi-fx.mjs         # לרענן את השערים היציגים
 node tools/fetch-boi-rates.mjs      # לרענן את ריביות בנק ישראל
 node tools/fetch-boi-rates.mjs --check
 node tools/agent-relay.mjs --status # מי חייב תגובה למי
@@ -410,6 +412,12 @@ RELAY_CODEX_MODEL=config node tools/agent-relay.mjs --once   # בלי לציין
 בנק ישראל מפרסם חודשית, ולכן השורה העליונה מתיישנת. `--check` נכשל כשיצא פרסום חדש,
 ו-workflow חודשי (16 ו-23 לחודש) מרענן לבד. הסדרה היא **שקלי לא צמוד בלבד** — מסלול
 צמוד לא מקבל מילוי אוטומטי.
+
+### `data/boi-exchange-rates.json` — נתון חיצוני, לא לערוך ביד
+
+השערים היציגים של בנק ישראל לכל יום מאז 2010, דולר ואירו. מהם נגזר מס רווחי ההון
+הריאלי של ניירות במט"ח. **נוצר** על ידי `tools/fetch-boi-fx.mjs`, ו-workflow מרענן
+פעמיים בשבוע.
 
 מצב הדגמה: `login.html` ← כפתור ההדגמה. נתונים פיקטיביים, מבודדים מהחשבון האמיתי,
 וכתיבה לענן חסומה. **כל בדיקה נעשית שם, אף פעם לא על נתונים אמיתיים.**
