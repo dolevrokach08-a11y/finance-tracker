@@ -121,6 +121,7 @@ a { color: var(--accent); }
 <!-- Firebase Auth & Data Loading -->
 <script type="module">
   import { injectNav, setNavUser, injectDemoBanner } from './shared/nav.js';
+  import { createCloudReader } from './shared/cloud-read.js';
   injectNav('tax');
 
   // Demo mode check
@@ -138,11 +139,11 @@ a { color: var(--accent); }
     }
   } catch(e) { console.warn('Demo module not loaded:', e); }
 
-  let auth, db, onAuthStateChanged, doc, getDoc, setDoc, runTransaction;
+  let auth, db, onAuthStateChanged, doc, readCloudDoc, setDoc, runTransaction;
   if (!_isDemoMode) {
     const fb = await import('./firebase-config.js');
     auth = fb.auth; db = fb.db; onAuthStateChanged = fb.onAuthStateChanged;
-    doc = fb.doc; getDoc = fb.getDoc; setDoc = fb.setDoc; runTransaction = fb.runTransaction;
+    doc = fb.doc; readCloudDoc = createCloudReader(fb); setDoc = fb.setDoc; runTransaction = fb.runTransaction;
   }
 
   window.__taxData = { loaded: false, years: {}, availableYears: [] };
@@ -359,14 +360,10 @@ a { color: var(--accent); }
       window.__financeDocRef = userDocRef;
       const payslipCoordinator = _createPayslipCoordinator();
 
-      // Read the three documents ONE AT A TIME, not concurrently.
-      //
-      // These were briefly fired together to save round trips. That was reverted:
-      // this page has no localStorage fallback for finance/tax data, so if the
-      // reads fail it renders as though the user has no payslips and no tax years —
-      // which reads as data loss. Saving RTTs is not worth any added risk to that,
-      // and a cold long-polling connection is more likely to carry later reads once
-      // the first has established it.
+      // The finance document goes first and alone, so on a weak connection nothing
+      // competes with it: this page has no localStorage copy of finance/tax data, and
+      // without it the screen looks as though the payslips and tax years are gone.
+      // The other two follow together; these are separate requests, not one stream.
       //
       // The portfolio document is its OWN read from users/{uid}/portfolio/data —
       // the same path portfolio.html established. holdings/purchases/sales/rates
@@ -374,21 +371,18 @@ a { color: var(--accent); }
       // document, and this page does not depend on portfolio.html being opened
       // first.
       //
-      // Still time-boxed: Firestore under experimentalForceLongPolling does not
-      // reliably reject when it cannot reach the backend, and an unbounded await
-      // left #root hidden forever.
-      const withTimeout = p => Promise.race([
-        p,
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Firestore timeout')), 15000))
-      ]);
+      // readCloudDoc (shared/cloud-read.js) reads over a plain request, because the
+      // SDK's stream can stall on the finance document and hang all three reads. It
+      // is time-boxed: an unbounded await left #root hidden forever.
       const settle = async p => {
         try { return { status: 'fulfilled', value: await p }; }
         catch (reason) { return { status: 'rejected', reason }; }
       };
-      const financeResult   = await settle(withTimeout(getDoc(userDocRef)));
-      const portfolioResult = await settle(withTimeout(getDoc(doc(db, 'users', user.uid, 'portfolio', 'data'))));
-      const settingsResult  = await settle(withTimeout(getDoc(doc(db, 'users', user.uid, 'finance', 'taxSettings'))));
+      const financeResult   = await settle(readCloudDoc('users', user.uid, 'finance', 'data'));
+      const [portfolioResult, settingsResult] = await Promise.all([
+        settle(readCloudDoc('users', user.uid, 'portfolio', 'data')),
+        settle(readCloudDoc('users', user.uid, 'finance', 'taxSettings'))
+      ]);
 
       // Load finance data from Firebase
       try {
