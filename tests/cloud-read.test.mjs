@@ -46,6 +46,29 @@ check('demo mode never reaches Lite', t.calls, ['sdk users/u/finance/data']);
 
 const page = readFileSync(join(ROOT, 'tax-optimizer.html'), 'utf8');
 check('all three page loads use the reader', (page.match(/settle\(readCloudDoc\(/g) || []).length, 3);
+const finance = readFileSync(join(ROOT, 'finance.html'), 'utf8').replace(/\r\n/g, '\n');
+const body = (from, to) => finance.slice(finance.indexOf(from), finance.indexOf(to, finance.indexOf(from)));
+const load = body('async function loadFromFirebase()', 'function loadFromLocalStorage()');
+check('the finance page loads through the reader, not the stream', [load.includes("await readCloudDoc('users', currentUser.uid, 'finance', 'data')"), load.includes('getDoc(')], [true, false]);
+check('saves are unlocked only after the cloud answered', load.indexOf('cloudLoadOk = true') > load.indexOf('await readCloudDoc('), true);
+// Run the page's own function with stand-ins for everything around it.
+async function runLoad(readCloudDoc) {
+  const run = new Function('readCloudDoc', `
+    let data = null, cloudLoadOk = false, cloudLastModified = null, localLoadTime, lastSyncTime, dataSource, syncStatus;
+    const currentUser = { uid: 'u' }, navigator = { onLine: true }, window = {}, console = { log() {}, warn() {}, error() {} };
+    const localStorage = { setItem() {} }, notify = () => {}, updateSyncWidget = () => {}, setSyncMeta = () => {}, getSyncMeta = () => null;
+    const loadFromLocalStorage = () => { data = 'local copy'; return true; };
+    ${load}
+    return loadFromFirebase().then(() => ({ cloudLoadOk, cloudLastModified, got: data && data.transactions ? data.transactions.length : data }));`);
+  return run(readCloudDoc);
+}
+const snapshot = d => async () => ({ exists: () => !!d, data: () => d });
+check('the finance page shows what the cloud returned', await runLoad(snapshot({ lastModified: 'T1', transactions: [1, 2, 3] })),
+  { cloudLoadOk: true, cloudLastModified: 'T1', got: 3 });
+check('a failed cloud read opens the local copy and keeps empty saves blocked', await runLoad(async () => { throw new Error('timeout'); }),
+  { cloudLoadOk: false, cloudLastModified: null, got: 'local copy' });
+const refocus = body("document.addEventListener('visibilitychange', async", 'visibility sync check failed');
+check('returning to the tab reads only the small fields', [refocus.includes('readCloudMetaViaRest(currentUser)'), refocus.includes('getDoc(')], [true, false]);
 const v = /firebasejs\/([\d.]+)\//;
 check('Lite is the same SDK version as firebase-config.js', v.exec(source)[1], v.exec(readFileSync(join(ROOT, 'firebase-config.js'), 'utf8'))[1]);
 
