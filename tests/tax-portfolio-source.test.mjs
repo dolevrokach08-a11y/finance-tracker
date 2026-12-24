@@ -18,7 +18,7 @@ const check = (label, condition) => {
 check('finance is read from its own document',
   src.includes("doc(db, 'users', user.uid, 'finance', 'data')"));
 check('portfolio is read independently from its own document',
-  src.includes("getDoc(doc(db, 'users', user.uid, 'portfolio', 'data'))"));
+  src.includes("readCloudDoc('users', user.uid, 'portfolio', 'data')"));
 
 const financeStart = src.indexOf('// Load finance data from Firebase');
 const portfolioStart = src.indexOf('// Portfolio is a separate Firestore document');
