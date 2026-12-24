@@ -3018,18 +3018,24 @@
         } catch(e) { console.warn('Demo module not loaded:', e); }
 
         // Firebase Import with error handling
-        let auth, db, onAuthStateChanged, doc, setDoc, getDoc;
+        let auth, db, onAuthStateChanged, doc, setDoc, getDoc, readCloudDoc;
         let firebaseLoaded = false;
 
         if (!_isDemoMode) {
             try {
-                const fb = await import('./firebase-config.js');
+                const [fb, { createCloudReader }] = await Promise.all([
+                    import('./firebase-config.js'),
+                    import('./shared/cloud-read.js')
+                ]);
                 auth = fb.auth;
                 db = fb.db;
                 onAuthStateChanged = fb.onAuthStateChanged;
                 doc = fb.doc;
                 setDoc = fb.setDoc;
                 getDoc = fb.getDoc;
+                // 15s + 5s: this page has a local copy to fall back on, so it waits less
+                // than the tax page does.
+                readCloudDoc = createCloudReader(fb, { liteTimeoutMs: 15000 });
                 firebaseLoaded = true;
             } catch (e) {
                 console.error('Firebase module failed to load:', e);
@@ -3352,9 +3358,10 @@
             if (Date.now() - lastVisibilityCheck < 30000) return; // don't spam on tab flicking
             lastVisibilityCheck = Date.now();
             try {
-                const snap = await getDoc(doc(db, 'users', currentUser.uid, 'finance', 'data'));
-                if (!snap.exists()) return;
-                const cloudData = snap.data() || {};
+                // Only the bookkeeping fields. Reading the whole document over the SDK's
+                // stream here could stall it for every read that came after.
+                const cloudData = await readCloudMetaViaRest(currentUser);
+                if (!cloudData) return;
                 const cloudMod = cloudData.lastModified || null;
                 if (!cloudMod || cloudMod === cloudLastModified) return;
                 // Another tab of this browser (or tax-optimizer.html) writing the same
@@ -4829,13 +4836,10 @@
             }
 
             try {
-                const userDocRef = doc(db, 'users', currentUser.uid, 'finance', 'data');
-
-                // Race between Firebase load and timeout
-                const timeoutPromise = new Promise((_, reject) =>
-                    setTimeout(() => reject(new Error('Firebase load timeout')), 10000)
-                );
-                const docSnap = await Promise.race([getDoc(userDocRef), timeoutPromise]);
+                // A plain request, not the SDK's stream, which stalls on this document
+                // (see shared/cloud-read.js). Time-boxed there; it rejects when both
+                // routes fail, and the catch below then opens the local copy.
+                const docSnap = await readCloudDoc('users', currentUser.uid, 'finance', 'data');
                 // We successfully reached Firestore and know its state (whether the doc
                 // exists or not). Only now is it safe to let saves overwrite the cloud.
                 cloudLoadOk = true;
