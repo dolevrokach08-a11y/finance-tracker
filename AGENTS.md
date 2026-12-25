@@ -319,6 +319,7 @@ node tests/ai-finance-context.test.mjs
 node tests/ai-proposals.test.mjs
 node tests/sale-tax.test.mjs
 node tests/real-capital-gains.test.mjs
+node tests/couple-gains.test.mjs
 node tools/fetch-boi-fx.mjs         # לרענן את השערים היציגים
 node tools/fetch-boi-rates.mjs      # לרענן את ריביות בנק ישראל
 node tools/fetch-boi-rates.mjs --check
