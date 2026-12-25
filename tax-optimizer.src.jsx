@@ -104,6 +104,19 @@ function earnerYearIncome(payslips, earner, year, todayMonth) {
   return { avg, count, months: keys.length, total, noIncome, missingPast };
 }
 
+// Investment income of a couple is taxed on one calculation only: the spouse with the
+// higher income from work (Income Tax Ordinance s.66(a)(2)). Whose name the account is in,
+// or that it is joint, does not matter, and it is never split. The other spouse's unused
+// points cannot reach it. Not handled: property owned a year before the marriage or
+// inherited (s.66(b)). With equal incomes the law gives no answer; the father is assumed.
+function householdGains(f, m, gain) {
+  const owner = m.annual > f.annual ? 'mother' : 'father';
+  const unused = (owner === 'mother' ? m : f).unused;
+  const lost = (owner === 'mother' ? f : m).unused;
+  const tax = Math.round(gain * CG_TAX_RATE);
+  return { owner, unused, lost, tax, saved: Math.min(tax, unused), optimal: Math.round(unused / CG_TAX_RATE) };
+}
+
 function calcTax(annual, brackets = TAX_BRACKETS) {
   let tax = 0, prev = 0;
   for (const b of brackets) {
@@ -1000,7 +1013,6 @@ function App() {
   ]);
   const [nextId, setNextId] = useState(saved?.nextId ?? 4);
   const [stl, setStl] = useState(saved?.stl ?? true);
-  const [jnt, setJnt] = useState(saved?.jnt ?? true);
   const [cg, setCg] = useState(saved?.cg ?? 80000);
   const [fRatio, setFRatio] = useState(saved?.fRatio ?? 1.0);
   const [mRatio, setMRatio] = useState(saved?.mRatio ?? 1.0);
@@ -1140,10 +1152,10 @@ function App() {
     if (!window.__saveTaxSettings) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
-      window.__saveTaxSettings({ fM, mM, children, nextId, stl, jnt, cg, fRatio, mRatio });
+      window.__saveTaxSettings({ fM, mM, children, nextId, stl, cg, fRatio, mRatio });
     }, 1500);
     return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-  }, [fM, mM, children, nextId, stl, jnt, cg, fRatio, mRatio]);
+  }, [fM, mM, children, nextId, stl, cg, fRatio, mRatio]);
 
   // Auto-select best year on load
   useEffect(() => {
@@ -1495,19 +1507,15 @@ function App() {
     };
 
     const f = calc(fM, false), m = calc(mM, true);
-    const fShare = jnt ? cg / 2 : cg, mShare = jnt ? cg / 2 : 0;
-    const fCGTax = Math.round(fShare * CG_TAX_RATE), mCGTax = Math.round(mShare * CG_TAX_RATE);
-    const fSaved = Math.min(fCGTax, f.unused), mSaved = Math.min(mCGTax, m.unused);
-    const fOpt = f.unused > 0 ? Math.round(f.unused / CG_TAX_RATE) : 0;
-    const mOpt = m.unused > 0 ? Math.round(m.unused / CG_TAX_RATE) : 0;
-    const hUnused = f.unused + m.unused;
+    const gains = householdGains(f, m, cg);
     const hGrant = f.wg.grant + m.wg.grant + f.tg + m.tg;
-    const hOpt = jnt ? fOpt + mOpt : fOpt;
 
-    return { f, m, fShare, mShare, fCGTax, mCGTax, fSaved, mSaved, fOpt, mOpt, hUnused, hGrant, hOpt, nK, nT, ages };
-  }, [fM, mM, children, stl, jnt, cg, taxParams]);
+    return { f, m, gains, hGrant, nK, nT, ages };
+  }, [fM, mM, children, stl, cg, taxParams]);
 
   const fm = n => n.toLocaleString("he-IL");
+  const gainsOwnerLabel = r.gains.owner === 'mother' ? 'האם' : 'האב';
+  const gainsOtherLabel = r.gains.owner === 'mother' ? 'האב' : 'האם';
   // Isolated left-to-right, so a minus or plus stays in front of its number.
   const shekels = (n, signed) => {
     const v = Math.round(n) || 0;
@@ -1542,9 +1550,9 @@ function App() {
 
       <section className="tax-kpi-strip" aria-label="תמונת מצב שנתית">
         <article><span>הכנסה שנתית</span><strong>{fm((fM + mM) * 12)} ₪</strong><small>שני בני הזוג</small></article>
-        <article><span>זיכוי זמין</span><strong>{fm(r.hUnused)} ₪</strong><small>לקיזוז רווחי הון</small></article>
+        <article><span>זיכוי זמין</span><strong>{fm(r.gains.unused)} ₪</strong><small>לקיזוז רווחי הון</small></article>
         <article><span>מענקים משוערים</span><strong>{fm(r.hGrant)} ₪</strong><small>לשנה</small></article>
-        <article><span>מימוש אופטימלי</span><strong>{fm(r.hOpt)} ₪</strong><small>לניצול מלוא הזיכוי</small></article>
+        <article><span>מימוש אופטימלי</span><strong>{fm(r.gains.optimal)} ₪</strong><small>לניצול מלוא הזיכוי</small></article>
       </section>
 
       {/* Tax-params staleness reminder — no official feed exists, so brackets are added manually */}
@@ -2007,10 +2015,9 @@ function App() {
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 12 }}>
             <Tog label="ישוב מזכה" active={stl} onClick={() => setStl(!stl)} />
-            <Tog label="חשבון משותף" active={jnt} onClick={() => setJnt(!jnt)} />
           </div>
           <div style={{ marginTop: 12 }}>
-            <Sl label="רווחי הון צבורים לממש" value={cg} onChange={setCg} min={0} max={500000} step={5000} suf="₪" tip="בחשבון משותף מתחלק 50/50" wide />
+            <Sl label="רווחי הון צבורים לממש" value={cg} onChange={setCg} min={0} max={500000} step={5000} suf="₪" tip="נרשם כולו אצל בעל/ת השכר הגבוה, גם בחשבון משותף" wide />
           </div>
         </section>
 
@@ -2027,11 +2034,11 @@ function App() {
             </span>
           </div>
           <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", marginBottom: 12, lineHeight: 1.5 }}>
-            לפי הפקודה (סע' 11, 40) — נקודות ילדים וזיכוי יישוב מזכה מקזזים <strong>רק מס על הכנסה מיגיעה אישית</strong>. רק נק' תושב/אישה מקזזות גם רווחי הון.
+            לפי הפקודה (סע' 11, 40) — נקודות ילדים וזיכוי יישוב מזכה מקזזים <strong>רק מס על הכנסה מיגיעה אישית</strong>. רק נק' תושב/אישה מקזזות גם רווחי הון, ורק אצל בן הזוג שהשכר שלו גבוה יותר: אצלו נרשמים כל רווחי ההון של הזוג (סע' 66).
           </div>
           <div className="tax-person-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            {[{ d: r.f, icon: "👨", clr: "#7ab8e0", lbl: "האב", base: "2.25 (תושב)" },
-              { d: r.m, icon: "👩", clr: "#d898c8", lbl: "האם", base: "2.75 (תושבת+אישה)" }].map(({ d, icon, clr, lbl, base }) => (
+            {[{ d: r.f, who: "father", icon: "👨", clr: "#7ab8e0", lbl: "האב", base: "2.25 (תושב)" },
+              { d: r.m, who: "mother", icon: "👩", clr: "#d898c8", lbl: "האם", base: "2.75 (תושבת+אישה)" }].map(({ d, who, icon, clr, lbl, base }) => (
               <div className="tax-person-card" key={lbl} style={{ background: "rgba(0,0,0,0.2)", borderRadius: 10, padding: 14 }}>
                 <div style={{ fontSize: 13, fontWeight: 700, color: clr, marginBottom: 8 }}>{icon} {lbl}</div>
 
@@ -2054,14 +2061,16 @@ function App() {
                   {d.workOnlyLost > 0 && (
                     <R label="נק' ילדים/יישוב שמתאדות" amount={`-${fm(d.workOnlyLost)} ₪`} color="#a0808a" />
                   )}
-                  <R label="זמין לקיזוז ר״ה" amount={`${fm(d.unused)} ₪`} color="hsl(142, 60%, 50%)" bold />
+                  {who === r.gains.owner
+                    ? <R label="זמין לקיזוז ר״ה" amount={`${fm(d.unused)} ₪`} color="hsl(142, 60%, 50%)" bold />
+                    : <R label="פנוי, אבל לא מקזז ר״ה" amount={`${fm(d.unused)} ₪`} color="#a0808a" bold />}
                 </div>
               </div>
             ))}
           </div>
           <div className="tax-result-callout tax-result-callout--credit" style={{ marginTop: 12, padding: "12px 16px", background: "rgba(76,175,80,0.08)", borderRadius: 10, textAlign: "center" }}>
             <div style={{ fontSize: 12, color: "hsl(215, 12%, 52%)" }}>סה״כ זמין לקיזוז מס רווחי הון</div>
-            <div style={{ fontSize: 26, fontWeight: 800, color: "hsl(142, 60%, 50%)" }}>{fm(r.hUnused)} ₪</div>
+            <div style={{ fontSize: 26, fontWeight: 800, color: "hsl(142, 60%, 50%)" }}>{fm(r.gains.unused)} ₪</div>
             <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)" }}>הולך לאיבוד — אלא אם מממשים רווחי הון</div>
           </div>
         </section>
@@ -2098,13 +2107,15 @@ function App() {
         <section className="tax-panel tax-view tax-view--capital tax-capital-gains" style={{ background: "rgba(255,255,255,0.035)", borderRadius: 14, border: "1px solid rgba(76,175,80,0.3)", padding: "18px", marginBottom: 16 }}>
           <h2 className="tax-panel__title" style={{ fontSize: 15, fontWeight: 700, color: "hsl(142, 60%, 50%)", margin: "0 0 12px" }}>🎯 מימוש רווחי הון</h2>
           <div className="tax-person-grid tax-capital-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 14 }}>
-            {[{ lbl: "👨 חלק האב", sh: r.fShare, tx: r.fCGTax, sv: r.fSaved, clr: "#7ab8e0" },
-              { lbl: "👩 חלק האם", sh: r.mShare, tx: r.mCGTax, sv: r.mSaved, clr: "#d898c8" }].map(x => (
+            {[{ who: "father", lbl: "👨 האב", clr: "#7ab8e0" },
+              { who: "mother", lbl: "👩 האם", clr: "#d898c8" }].map(x => x.who === r.gains.owner
+              ? { ...x, sh: cg, tx: r.gains.tax, sv: r.gains.saved }
+              : { ...x, sh: 0, tx: 0, sv: 0 }).map(x => (
               <div className="tax-person-card" key={x.lbl} style={{ background: "rgba(0,0,0,0.2)", borderRadius: 10, padding: 14 }}>
                 <div style={{ fontSize: 13, fontWeight: 700, color: x.clr, marginBottom: 8 }}>{x.lbl}</div>
                 <R label="רווח הון" amount={`${fm(x.sh)} ₪`} />
                 <R label="מס 25%" amount={`${fm(x.tx)} ₪`} color="#e07070" />
-                <R label="קיזוז מזיכויים" amount={`-${fm(x.sv)} ₪`} color="#5ab85a" />
+                <R label="קיזוז מזיכויים" amount={`${x.sv > 0 ? "-" : ""}${fm(x.sv)} ₪`} color="#5ab85a" />
                 <R label="מס נותר" amount={`${fm(x.tx - x.sv)} ₪`} bold />
                 <div className="tax-offset-meter" title={`נוצלו ${x.tx > 0 ? Math.min(100, x.sv / x.tx * 100).toFixed(0) : 0}% מהמס באמצעות זיכויים`}>
                   <span><i style={{ width: `${x.tx > 0 ? Math.min(100, x.sv / x.tx * 100) : 0}%` }}></i></span>
@@ -2113,15 +2124,24 @@ function App() {
               </div>
             ))}
           </div>
+          <p style={{ fontSize: 12, color: "hsl(215, 12%, 52%)", lineHeight: 1.6, margin: "0 0 14px" }}>
+            {fM === mM
+              ? "כל רווח ההון של הזוג נרשם אצל בעל/ת השכר הגבוה (סע' 66). כאן השכר זהה, והחישוב מניח שזה האב."
+              : `כל רווח ההון נרשם אצל ${gainsOwnerLabel}, כי השכר השנתי שם גבוה יותר (סע' 66). זה לא תלוי בשאלה על שם מי החשבון.`}
+            {r.gains.lost > 0 && <> זיכוי של {fm(r.gains.lost)} ₪ אצל {gainsOtherLabel} נשאר פנוי ואי אפשר להעביר אותו.</>}
+          </p>
           <div className="tax-optimal-callout" style={{ padding: "14px 16px", borderRadius: 10, background: "linear-gradient(135deg,rgba(76,175,80,0.1),rgba(76,175,80,0.03))", border: "1px solid rgba(76,175,80,0.25)" }}>
             <div className="tax-optimal-callout__orbit" aria-hidden="true"><i></i><i></i></div>
             <div className="tax-optimal-callout__copy">
               <span>סכום מימוש אופטימלי</span>
-              <strong>{fm(r.hOpt)} ₪</strong>
-              <small>{jnt ? `${fm(r.fOpt)} ₪ אב + ${fm(r.mOpt)} ₪ אם` : `מיוחס לאב`} · מס אפקטיבי 0%</small>
+              <strong>{fm(r.gains.optimal)} ₪</strong>
+              <small>מנקודות הזיכוי של {gainsOwnerLabel} · כולל רווח שכבר מומש השנה</small>
             </div>
-            <div className="tax-optimal-callout__refund"><span>החזר מס צפוי</span><strong>{fm(r.hUnused)} ₪</strong></div>
+            <div className="tax-optimal-callout__refund"><span>החזר מס צפוי</span><strong>{fm(r.gains.unused)} ₪</strong></div>
           </div>
+          <p style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", lineHeight: 1.6, margin: "10px 0 0" }}>
+            לא נכלל כאן: זיכוי על הפקדות לפנסיה ועל תרומות מגדיל את הסכום, ומס על דיבידנד וריבית מקטין אותו.
+          </p>
         </section>
 
         {/* BOTTOM LINE */}
@@ -2137,23 +2157,25 @@ function App() {
             <div className="tax-scenario-card tax-scenario-card--actual" style={{ padding: 14, borderRadius: 10, background: "rgba(77,171,247,0.06)", border: "1px solid rgba(77,171,247,0.25)" }}>
               <div style={{ fontSize: 12, color: "#7ab8e0", marginBottom: 6, fontWeight: 600 }}>📌 מימוש בפועל ({fm(cg)} ₪)</div>
               <R label="מענקים" amount={`${fm(r.hGrant)} ₪`} />
-              <R label="חיסכון מס" amount={`${fm(r.fSaved + r.mSaved)} ₪`} color="#5ab85a" />
-              <R label="סה״כ" amount={`${fm(r.hGrant + r.fSaved + r.mSaved)} ₪`} color="#7ab8e0" bold />
+              <R label="חיסכון מס" amount={`${fm(r.gains.saved)} ₪`} color="#5ab85a" />
+              <R label="סה״כ" amount={`${fm(r.hGrant + r.gains.saved)} ₪`} color="#7ab8e0" bold />
             </div>
             <div className="tax-scenario-card tax-scenario-card--optimal" style={{ padding: 14, borderRadius: 10, background: "rgba(30,120,30,0.06)", border: "1px solid rgba(30,120,30,0.25)" }}>
-              <div style={{ fontSize: 12, color: "#5ab85a", marginBottom: 6, fontWeight: 600 }}>✨ מימוש אופטימלי ({fm(r.hOpt)} ₪)</div>
+              <div style={{ fontSize: 12, color: "#5ab85a", marginBottom: 6, fontWeight: 600 }}>✨ מימוש אופטימלי ({fm(r.gains.optimal)} ₪)</div>
               <R label="מענקים" amount={`${fm(r.hGrant)} ₪`} />
-              <R label="חיסכון מס" amount={`${fm(r.hUnused)} ₪`} color="#5ab85a" />
-              <R label="סה״כ" amount={`${fm(r.hGrant + r.hUnused)} ₪`} color="#5ab85a" bold />
+              <R label="חיסכון מס" amount={`${fm(r.gains.unused)} ₪`} color="#5ab85a" />
+              <R label="סה״כ" amount={`${fm(r.hGrant + r.gains.unused)} ₪`} color="#5ab85a" bold />
             </div>
           </div>
           <div className="tax-result-callout tax-result-callout--saving" style={{ marginTop: 14, padding: "14px", borderRadius: 10, background: "rgba(76,175,80,0.1)", textAlign: "center" }}>
             <div style={{ fontSize: 12, color: "hsl(215, 12%, 52%)" }}>רווח נוסף ממימוש בפועל</div>
-            <div style={{ fontSize: 30, fontWeight: 800, color: "hsl(142, 60%, 50%)" }}>+{fm(r.fSaved + r.mSaved)} ₪</div>
+            <div style={{ fontSize: 30, fontWeight: 800, color: "hsl(142, 60%, 50%)" }}>+{fm(r.gains.saved)} ₪</div>
             <div style={{ fontSize: 12, color: "hsl(215, 12%, 52%)" }}>
-              {r.fSaved + r.mSaved < r.hUnused
-                ? `ניתן לחסוך עוד ${fm(r.hUnused - r.fSaved - r.mSaved)} ₪ ע״י מימוש ${fm(r.hOpt - cg)} ₪ נוספים`
-                : "ניצול מלוא הזיכויים! 🎯"}
+              {r.gains.saved < r.gains.unused
+                ? `ניתן לחסוך עוד ${fm(r.gains.unused - r.gains.saved)} ₪ ע״י מימוש ${fm(r.gains.optimal - cg)} ₪ נוספים`
+                : r.gains.tax > r.gains.saved
+                  ? `הזיכוי נוצל במלואו. על ${fm(cg - r.gains.optimal)} ₪ שמעבר לו נשאר מס של ${fm(r.gains.tax - r.gains.saved)} ₪`
+                  : "ניצול מלוא הזיכויים! 🎯"}
             </div>
           </div>
         </section>
@@ -2345,7 +2367,7 @@ function App() {
           {[
             ["1", "הגשת בקשה למענק עבודה", "שני בני הזוג בנפרד, לשנת 2024 (עד 31.12.26) ו-2025 (עד 31.12.27)"],
             ["2", "בדיקת רווחים צבורים", "בקש טופס 867 מהבנק/ברוקר"],
-            ["3", `מימוש עד ${fm(r.hOpt)} ₪`, "לפני 30.12 (אירופה) / 31.12 (ארה״ב) — קנה מחדש מיד"],
+            ["3", `מימוש עד ${fm(r.gains.optimal)} ₪`, "לפני 30.12 (אירופה) / 31.12 (ארה״ב) — קנה מחדש מיד"],
             ["4", "הגשת דוח שנתי", "עם רו״ח, כלול 867 + כל ההכנסות → החזר מס"],
             ["5", "עדכון טופס 101", "פרטי ילדים + ישוב מזכה"],
           ].map(([n, t, d]) => (
