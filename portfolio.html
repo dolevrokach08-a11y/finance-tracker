@@ -3897,11 +3897,17 @@
         }
 
         // Firebase Import
-        let auth, db, onAuthStateChanged, doc, setDoc, getDoc, collection, getDocs, deleteDoc;
+        let auth, db, onAuthStateChanged, doc, setDoc, readCloudDoc, collection, getDocs, deleteDoc;
         if (!_isDemoMode) {
-            const fb = await import('./firebase-config.js');
+            const [fb, { createCloudReader }] = await Promise.all([
+                import('./firebase-config.js'),
+                import('./shared/cloud-read.js')
+            ]);
             auth = fb.auth; db = fb.db; onAuthStateChanged = fb.onAuthStateChanged;
-            doc = fb.doc; setDoc = fb.setDoc; getDoc = fb.getDoc;
+            doc = fb.doc; setDoc = fb.setDoc;
+            // Every single-document read here is a plain, time-boxed request rather than
+            // the SDK's stream, which can stall (see shared/cloud-read.js).
+            readCloudDoc = createCloudReader(fb, { liteTimeoutMs: 15000 });
             collection = fb.collection; getDocs = fb.getDocs; deleteDoc = fb.deleteDoc;
         }
 
@@ -4429,8 +4435,7 @@ async function fetchDailyPricesFromFirebase(date) {
         const dateStr = new Date(date).toISOString().split('T')[0];
         console.log(`📥 Fetching daily prices for ${dateStr}...`);
         
-        const priceDocRef = doc(db, 'dailyPrices', dateStr);
-        const priceDocSnap = await getDoc(priceDocRef);
+        const priceDocSnap = await readCloudDoc('dailyPrices', dateStr);
         
         if (priceDocSnap.exists()) {
             const data = priceDocSnap.data();
@@ -6809,8 +6814,7 @@ function calculateTWRv3(startDate = null) {
             // is undefined. Fall through to the proxies instead of throwing.
             if (_isDemoMode) return null;
             try {
-                const docRef = doc(db, 'indexHistory', 'latest');
-                const docSnap = await getDoc(docRef);
+                const docSnap = await readCloudDoc('indexHistory', 'latest');
                 
                 if (docSnap.exists()) {
                     const data = docSnap.data();
@@ -8343,13 +8347,10 @@ function calculateTWRv3(startDate = null) {
                 // cloudLastModified is null when the load fell back to localStorage —
                 // that's precisely when a blind setDoc wipes another device's newer data.
                 if (!skipConflictCheck) {
-                    // Time-boxed: an unreachable Firestore backend makes getDoc hang
-                    // rather than reject, which would stall every save before setDoc.
-                    const cloudDoc = await Promise.race([
-                        getDoc(userDocRef),
-                        new Promise((_, reject) =>
-                            setTimeout(() => reject(new Error('conflict-check timeout')), 8000))
-                    ]);
+                    // Time-boxed inside the reader, so an unreachable backend cannot
+                    // stall the save. If it cannot be read at all this throws, and the
+                    // change stays local and flagged unsynced.
+                    const cloudDoc = await readCloudDoc('users', currentUser.uid, 'portfolio', 'data');
                     if (cloudDoc.exists()) {
                         const cloudData = cloudDoc.data() || {};
                         const currentCloudModified = cloudData.lastModified;
@@ -8449,7 +8450,7 @@ function calculateTWRv3(startDate = null) {
             if (Date.now() - lastVisibilityCheck < 30000) return; // don't spam on tab flicking
             lastVisibilityCheck = Date.now();
             try {
-                const snap = await getDoc(doc(db, 'users', currentUser.uid, 'portfolio', 'data'));
+                const snap = await readCloudDoc('users', currentUser.uid, 'portfolio', 'data');
                 if (!snap.exists()) return;
                 const cloudData = snap.data() || {};
                 const cloudMod = cloudData.lastModified || null;
@@ -8479,7 +8480,7 @@ function calculateTWRv3(startDate = null) {
         async function loadData() {
             if (_isDemoMode) {
                 // No Firebase in demo mode: the import block above is skipped, so
-                // doc/db/getDoc are undefined and the cloud call would throw. The
+                // doc/db/readCloudDoc are undefined and the cloud call would throw. The
                 // demo dataset is the source here — deliberately NOT localStorage,
                 // which holds the real account's portfolio.
                 if (window.__demoPortfolioData) {
@@ -8494,8 +8495,7 @@ function calculateTWRv3(startDate = null) {
             }
             
             try {
-                const userDocRef = doc(db, 'users', currentUser.uid, 'portfolio', 'data');
-                const docSnap = await getDoc(userDocRef);
+                const docSnap = await readCloudDoc('users', currentUser.uid, 'portfolio', 'data');
                 
                 if (docSnap.exists()) {
                     const loaded = docSnap.data();

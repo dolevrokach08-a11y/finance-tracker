@@ -1182,7 +1182,7 @@ tr:hover td{background:var(--bg-elevated);}
 
 <script type="module">
 // ═══════════════════════════ FIREBASE ═══════════════════════════
-let auth, db, onAuthStateChanged, doc, setDoc, getDoc;
+let auth, db, onAuthStateChanged, doc, setDoc, readCloudDoc;
 let firebaseReady = false;
 let currentUser = null;
 const demoModule = await import('./demo-data.js');
@@ -1193,13 +1193,16 @@ if (_isDemoMode) {
     currentUser = demoModule.getDemoUser();
 } else {
     try {
-        const fb = await import('./firebase-config.js');
+        const [fb, { createCloudReader }] = await Promise.all([
+            import('./firebase-config.js'),
+            import('./shared/cloud-read.js')
+        ]);
         auth = fb.auth;
         db = fb.db;
         onAuthStateChanged = fb.onAuthStateChanged;
         doc = fb.doc;
         setDoc = fb.setDoc;
-        getDoc = fb.getDoc;
+        readCloudDoc = createCloudReader(fb, { liteTimeoutMs: 15000 });
         firebaseReady = true;
     } catch(e) {
         console.warn('Firebase not available, using localStorage only:', e.message);
@@ -1243,8 +1246,7 @@ if (firebaseReady) {
 async function loadFromFirebase() {
     if (!currentUser || !firebaseReady) return;
     try {
-        const userDocRef = doc(db, 'users', currentUser.uid, 'mortgage', 'data');
-        const snapshot = await getDoc(userDocRef);
+        const snapshot = await readCloudDoc('users', currentUser.uid, 'mortgage', 'data');
         if (snapshot.exists()) {
             const saved = snapshot.data();
             const cloudMod = saved.lastModified || null;

@@ -69,6 +69,33 @@ check('a failed cloud read opens the local copy and keeps empty saves blocked', 
   { cloudLoadOk: false, cloudLastModified: null, got: 'local copy' });
 const refocus = body("document.addEventListener('visibilitychange', async", 'visibility sync check failed');
 check('returning to the tab reads only the small fields', [refocus.includes('readCloudMetaViaRest(currentUser)'), refocus.includes('getDoc(')], [true, false]);
+// The other screens. Each function is run as the page has it, with stand-ins around it.
+for (const f of ['app/core/firebase-session.js', 'portfolio.html', 'mortgage.html']) {
+  const code = readFileSync(join(ROOT, f), 'utf8');
+  check(f + ' reads documents only through the reader', [/\bgetDoc\(/.test(code), code.includes('createCloudReader(')], [false, true]);
+}
+const portfolioPage = readFileSync(join(ROOT, 'portfolio.html'), 'utf8').replace(/\r\n/g, '\n');
+const loadData = portfolioPage.slice(portfolioPage.indexOf('async function loadData()'), portfolioPage.indexOf('function loadFromLocalStorage()'));
+const runPortfolio = readCloudDoc => new Function('readCloudDoc', `
+  let portfolio = null, cloudLastModified = null;
+  const _isDemoMode = false, currentUser = { uid: 'u' }, console = { log() {}, warn() {}, error() {} };
+  const window = { FTData: { normalizePortfolio: d => d } }, localStorage = { setItem() {} }, migrateOldData = () => {};
+  const loadFromLocalStorage = () => { portfolio = 'local copy'; return true; };
+  ${loadData}
+  return loadData().then(() => [cloudLastModified, portfolio.holdings ? portfolio.holdings.length : portfolio]);`)(readCloudDoc);
+check('investments show what the cloud returned', await runPortfolio(snapshot({ lastModified: 'T1', holdings: [1, 2] })), ['T1', 2]);
+check('investments open the local copy when it cannot be read', await runPortfolio(async () => { throw new Error('timeout'); }), [null, 'local copy']);
+
+const mortgagePage = readFileSync(join(ROOT, 'mortgage.html'), 'utf8').replace(/\r\n/g, '\n');
+const loadMortgage = mortgagePage.slice(mortgagePage.indexOf('async function loadFromFirebase()'), mortgagePage.indexOf('window._saveToFirebase = async'));
+const runMortgage = readCloudDoc => new Function('readCloudDoc', `
+  const seen = [], currentUser = { uid: 'u' }, firebaseReady = true, console = { log() {}, warn() {}, error() {} };
+  const window = { loadFirebaseData: d => seen.push(d.tranches.length), SyncWidget: { shouldPreserveLocal: () => false,
+    markLoadedFromCloud: m => seen.push(m), markLocalOnly: () => seen.push('local'), markError: () => seen.push('error') } };
+  ${loadMortgage}
+  return loadFromFirebase().then(() => seen);`)(readCloudDoc);
+check('mortgage shows what the cloud returned', await runMortgage(snapshot({ lastModified: 'T1', tranches: [1, 2, 3] })), [3, 'T1']);
+check('mortgage says so when it cannot be read', await runMortgage(async () => { throw new Error('timeout'); }), ['error']);
 const v = /firebasejs\/([\d.]+)\//;
 check('Lite is the same SDK version as firebase-config.js', v.exec(source)[1], v.exec(readFileSync(join(ROOT, 'firebase-config.js'), 'utf8'))[1]);
 
