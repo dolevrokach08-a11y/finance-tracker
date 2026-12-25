@@ -8,6 +8,7 @@ import {
     generateDemoMortgageData,
 } from '../../demo-data.js';
 import { SyncBus } from '../../shared/sync-bus.js';
+import { createCloudReader } from '../../shared/cloud-read.js';
 
 const DATASETS = [
     { id: 'portfolio', collection: 'portfolio', localKey: 'portfolio', metaKey: 'portfolio_sync_meta' },
@@ -58,13 +59,6 @@ function readLocalData(demo = false) {
     return { finance, portfolio, mortgage, cachedTwr, cachedFinance };
 }
 
-function withTimeout(promise, ms = 15000) {
-    return Promise.race([
-        promise,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore timeout')), ms)),
-    ]);
-}
-
 // The legacy pages stamp every cloud write with the writing browser's id, so
 // that conflict checks can ask "did a DIFFERENT device write this?" rather than
 // "did the timestamp move?" — the second question is also true for this
@@ -88,6 +82,7 @@ function canReplaceLocal(dataset, cloud) {
 
 export async function createFirebaseSession(store) {
     let firebase = null;
+    let readCloudDoc = null;
     let currentUser = null;
     let unsubscribeSync = null;
     const demo = isDemoMode();
@@ -111,8 +106,9 @@ export async function createFirebaseSession(store) {
         let foreignWrite = false;
         await Promise.all(DATASETS.map(async dataset => {
             try {
-                const reference = firebase.doc(firebase.db, 'users', currentUser.uid, dataset.collection, 'data');
-                const snapshot = await withTimeout(firebase.getDoc(reference));
+                // Three separate requests. On the SDK's one stream, a stall on the large
+                // finance document took the other two down with it.
+                const snapshot = await readCloudDoc('users', currentUser.uid, dataset.collection, 'data');
                 successfulReads += 1;
                 if (!snapshot.exists()) return;
                 const cloud = snapshot.data();
@@ -167,6 +163,7 @@ export async function createFirebaseSession(store) {
         }, 'session:demo-ready');
     } else {
         firebase = await import('../../firebase-config.js');
+        readCloudDoc = createCloudReader(firebase, { liteTimeoutMs: 15000 });
         currentUser = await new Promise(resolve => {
             let stop = () => {};
             stop = firebase.onAuthStateChanged(firebase.auth, user => {
