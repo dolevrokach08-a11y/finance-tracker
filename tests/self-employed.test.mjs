@@ -26,9 +26,9 @@ const body = [
   'const SETTLEMENT_CEILING = 0, SETTLEMENT_RATE = 0, stl = false, nK = 3, nT = 1;',
   fn('childCreditPoints'), fn('calcTax').replace(' = TAX_BRACKETS', ''), fn('calcGrant'), fn('calcToddler'),
   cut('const SE_OLD', 'function selfEmployedNI('), fn('selfEmployedNI'),
-  cut('const EMPTY_BIZ', 'function calcTax('),
+  cut('const NOT_SE', 'function calcTax('),
   cut('const calc = (monthly, isMother', 'const f = calc('),
-  'return { calc, selfEmployedNI, bizProfit };',
+  'return { calc, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit };',
 ].join('\n');
 
 const taxParams = {
@@ -38,7 +38,11 @@ const taxParams = {
     { limit: 269280, rate: 0.31 }, { limit: 560280, rate: 0.35 }, { limit: Infinity, rate: 0.47 },
   ],
 };
-const { calc, selfEmployedNI, bizProfit } = new Function('taxParams', 'ages', body)(taxParams, []);
+const { calc: calcBiz, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit } = new Function('taxParams', 'ages', body)(taxParams, []);
+
+// A plain business with this profit; a negative one is a loss.
+const calc = (monthly, isMother, profit = 0) => calcBiz(monthly, isMother,
+  profit ? { on: true, revenue: Math.max(0, profit), expenses: Math.max(0, -profit) } : null);
 
 let failed = 0;
 const check = (label, got, want) => {
@@ -113,6 +117,29 @@ check('small profit, unused points → no extra tax', calc(3000, false, 12000).b
 
 // The work grant looks at salary and business together.
 check('business income can end the grant', [calc(5000, true).wg.ok, calc(5000, true, 60000).wg.ok], [true, false]);
+
+// "Does not meet the definition". The Institute's example: 12,000 a month of income not from
+// work, no salary → 931.29 + 104.05 = 1,035 a month.
+near('published example: income not from work', notSelfEmployedNI(144000, 0).total / 12, 1035.34, 0.1);
+// Kol Zchut's: 20,000 of work and 10,000 on top → 6,558 × 12.17% = 798 a month.
+near('published example: stacked on a salary', notSelfEmployedNI(120000, 240000).total / 12, 798.1, 0.1);
+near('and capped at the ceiling', notSelfEmployedNI(480000, 240000).total / 12, 31910 * 0.1217, 0.5);
+
+const small = { on: true, revenue: 50000, expenses: 10000, notSE: true };
+check('up to 41,304 a year nothing is owed', bizNI(small, 120000, 2026).total, 0);
+near('only the excess is charged', bizNI({ ...small, expenses: 0 }, 120000, 2026).total, (50000 - 41304) * 0.1217, 1);
+check('half the average wage makes it self-employed anyway',
+  bizNI({ on: true, revenue: 90000, expenses: 0, notSE: true }, 120000, 2026), selfEmployedNI(90000, 120000, 2026));
+
+// Micro business: 30% flat, typed expenses ignored, no National Insurance deduction on top.
+check('micro profit is 70% of revenue', bizProfit({ on: true, revenue: 50000, expenses: 9999, micro: true }), 35000);
+check('micro above the ceiling falls back to typed expenses', bizProfit({ on: true, revenue: 130000, expenses: 30000, micro: true }), 100000);
+{
+  const d = calcBiz(10000, false, { on: true, revenue: 50000, expenses: 0, micro: true, notSE: true });
+  check('micro and not self-employed: taxed on 35,000, no contributions', [d.annual, d.biz.ni], [155000, 0]);
+  const se = calcBiz(10000, false, { on: true, revenue: 50000, expenses: 0, micro: true });
+  check('micro but self-employed: contributions, not deducted again', [se.annual, se.biz.ni > 0], [155000, true]);
+}
 
 if (failed) { console.error(`\n${failed} failed`); process.exit(1); }
 console.log('\nAll self-employed checks passed.');
