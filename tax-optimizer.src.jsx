@@ -184,6 +184,9 @@ const bizProfit = (b) => {
   const revenue = Number(b.revenue) || 0;
   return isMicro(b) ? Math.round(revenue * (1 - MICRO_EXPENSES)) : revenue - (Number(b.expenses) || 0);
 };
+// What the business leaves before tax. The flat 30% is an expense for the tax calculation
+// only, not money that went out, so a micro business is counted from its full revenue.
+const bizCash = (b) => b && b.on && isMicro(b) ? Number(b.revenue) || 0 : bizProfit(b);
 // Contributions by status. The 30% of a micro business already covers National Insurance,
 // so nothing more comes off its income tax.
 function bizNI(b, salaryAnnual, year) {
@@ -1803,10 +1806,10 @@ function App() {
                       )}
                       {d.biz && (
                         <div style={{ marginTop: 10 }}>
-                          <R label={d.biz.profit < 0 ? "הפסד" : "רווח לפני מס"} color="var(--product-text)" amount={shekels(d.biz.profit)} />
+                          <R label={d.biz.profit < 0 ? "הפסד" : isMicro(biz[who]) ? "רווח לצורך מס" : "רווח לפני מס"} color="var(--product-text)" amount={shekels(d.biz.profit)} />
                           <R label="ביטוח לאומי ובריאות לשנה" color="var(--product-text)" amount={shekels(-d.biz.ni)} />
                           <R label={d.biz.extraTax < 0 ? "חיסכון במס הכנסה" : "תוספת מס הכנסה"} color="var(--product-text)" amount={shekels(-d.biz.extraTax)} />
-                          <R label="נשאר אחרי מס" color="var(--product-text)" amount={shekels(d.biz.profit - d.biz.ni - d.biz.extraTax)} bold />
+                          <R label={isMicro(biz[who]) ? "נשאר אחרי מס, לפני הוצאות בפועל" : "נשאר אחרי מס"} color="var(--product-text)" amount={shekels(bizCash(biz[who]) - d.biz.ni - d.biz.extraTax)} bold />
                         </div>
                       )}
                     </div>

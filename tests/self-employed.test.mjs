@@ -28,7 +28,7 @@ const body = [
   cut('const SE_OLD', 'function selfEmployedNI('), fn('selfEmployedNI'),
   cut('const NOT_SE', 'function calcTax('),
   cut('const calc = (monthly, isMother', 'const f = calc('),
-  'return { calc, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit };',
+  'return { calc, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit, bizCash };',
 ].join('\n');
 
 const taxParams = {
@@ -38,7 +38,7 @@ const taxParams = {
     { limit: 269280, rate: 0.31 }, { limit: 560280, rate: 0.35 }, { limit: Infinity, rate: 0.47 },
   ],
 };
-const { calc: calcBiz, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit } = new Function('taxParams', 'ages', body)(taxParams, []);
+const { calc: calcBiz, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit, bizCash } = new Function('taxParams', 'ages', body)(taxParams, []);
 
 // A plain business with this profit; a negative one is a loss.
 const calc = (monthly, isMother, profit = 0) => calcBiz(monthly, isMother,
@@ -133,6 +133,9 @@ check('half the average wage makes it self-employed anyway',
 
 // Micro business: 30% flat, typed expenses ignored, no National Insurance deduction on top.
 check('micro profit is 70% of revenue', bizProfit({ on: true, revenue: 50000, expenses: 9999, micro: true }), 35000);
+check('but the money left is counted from full revenue', bizCash({ on: true, revenue: 8780, expenses: 0, micro: true }), 8780);
+check('a regular business: from its profit', bizCash({ on: true, revenue: 50000, expenses: 10000 }), 40000);
+check('switched off: nothing', bizCash({ on: false, revenue: 8780, micro: true }), 0);
 check('micro above the ceiling falls back to typed expenses', bizProfit({ on: true, revenue: 130000, expenses: 30000, micro: true }), 100000);
 {
   const d = calcBiz(10000, false, { on: true, revenue: 50000, expenses: 0, micro: true, notSE: true });
