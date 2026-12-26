@@ -31,7 +31,7 @@ const body = [
   'const CG_TAX_RATE = 0.25, SETTLEMENT_CEILING = 0, SETTLEMENT_RATE = 0, stl = false, nK = 0, nT = 0;',
   'const calcGrant = () => ({}), calcToddler = () => 0;',
   fn('childCreditPoints'), fn('householdGains'), fn('calcTax').replace(' = TAX_BRACKETS', ''),
-  cut('const calc = (monthly, isMother)', 'const f = calc('),
+  cut('const calc = (monthly, isMother', 'const f = calc('),
   'return { f: calc(father / 12, false), m: calc(mother / 12, true), householdGains };',
 ].join('\n');
 

@@ -117,6 +117,48 @@ function householdGains(f, m, gain) {
   return { owner, unused, lost, tax, saved: Math.min(tax, unused), optimal: Math.round(unused / CG_TAX_RATE) };
 }
 
+// National Insurance + health contributions of a self-employed person (18 to retirement).
+// `reduced` and `cap` are monthly incomes; the reduced rate applies up to `reduced`.
+// Sources: btl.gov.il self-employed rates page (2026) and the yearly circulars (2022–2025).
+// In January 2025 alone the full health rate was 5.16%, not 5.17%; ignored here.
+const SE_OLD = { niLow: 0.0287, niHigh: 0.1283, healthLow: 0.031, healthHigh: 0.05 };
+const SE_NEW = { niLow: 0.0447, niHigh: 0.1283, healthLow: 0.0323, healthHigh: 0.0517 };
+const SE_NI_PARAMS = {
+  2022: { ...SE_OLD, reduced: 6331, cap: 45075 },
+  2023: { ...SE_OLD, reduced: 7122, cap: 47465 },
+  2024: { ...SE_OLD, reduced: 7522, cap: 49030 },
+  2025: { ...SE_NEW, reduced: 7522, cap: 50695 },
+  2026: { ...SE_NEW, reduced: 7703, cap: 51910 },
+};
+const SE_NI_LAST_YEAR = 2026; // 2027 was not published when this was written
+const SE_NI_DEDUCTIBLE = 0.52; // of the National Insurance part only, never of health
+
+// Yearly contributions on a business profit. Salary, if any, uses up the reduced band and
+// the ceiling first. 52% of the National Insurance part comes off the profit before the
+// contributions themselves are computed, so the base solves
+//   base = profit − 0.52 × NI(base)
+// which is the closed formula the National Insurance Institute publishes.
+// Not modelled: the minimum contribution on very low income, and pension deposits.
+function selfEmployedNI(profit, salaryAnnual, year) {
+  const p = SE_NI_PARAMS[Math.min(year, SE_NI_LAST_YEAR)];
+  if (!(profit > 0)) return { ni: 0, health: 0, total: 0, deduction: 0, base: 0 };
+  const lowRoom = Math.max(0, p.reduced * 12 - salaryAnnual);
+  const room = Math.max(0, p.cap * 12 - salaryAnnual);
+  const d = SE_NI_DEDUCTIBLE;
+  let base = profit / (1 + d * p.niLow);
+  if (base > lowRoom) base = (profit + d * lowRoom * (p.niHigh - p.niLow)) / (1 + d * p.niHigh);
+  base = Math.min(base, room);
+  const low = Math.min(base, lowRoom), high = base - low;
+  const ni = low * p.niLow + high * p.niHigh;
+  const health = low * p.healthLow + high * p.healthHigh;
+  return { ni, health, total: Math.round(ni + health), deduction: ni * d, base };
+}
+
+// The yearly profit a business entry stands for. Switched off counts as no business, but
+// what was typed is kept. Expenses above revenue give a negative profit: a loss.
+const EMPTY_BIZ = { on: false, revenue: 0, expenses: 0 };
+const bizProfit = (b) => b && b.on ? (Number(b.revenue) || 0) - (Number(b.expenses) || 0) : 0;
+
 function calcTax(annual, brackets = TAX_BRACKETS) {
   let tax = 0, prev = 0;
   for (const b of brackets) {
@@ -946,7 +988,7 @@ function TaxBracketWaterfall({ fatherAnnual, motherAnnual, brackets = TAX_BRACKE
     return (
       <div className="tax-waterfall__person" style={{ marginBottom: 16 }}>
         <div className="tax-waterfall__person-head" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-          <span className="tax-waterfall__person-label" style={{ fontSize: 13, fontWeight: 600, color: clr }}>{label} — ₪{fmNum(annual)} שנתי</span>
+          <span className="tax-waterfall__person-label" style={{ fontSize: 13, fontWeight: 600, color: clr }}>{label} — הכנסה חייבת ₪{fmNum(annual)} לשנה</span>
           <span className="tax-waterfall__tax" style={{ fontSize: 13, fontWeight: 700, color: '#ef4444' }}>מס: ₪{fmNum(totalTax)} ({annual > 0 ? (totalTax / annual * 100).toFixed(1) : 0}%)</span>
         </div>
         <div className="tax-waterfall__track" style={{ display: 'flex', height: 36, borderRadius: 8, overflow: 'hidden', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.08)' }}>
@@ -1016,6 +1058,11 @@ function App() {
   const [cg, setCg] = useState(saved?.cg ?? 80000);
   const [fRatio, setFRatio] = useState(saved?.fRatio ?? 1.0);
   const [mRatio, setMRatio] = useState(saved?.mRatio ?? 1.0);
+  const [biz, setBiz] = useState({
+    father: { ...EMPTY_BIZ, ...saved?.biz?.father },
+    mother: { ...EMPTY_BIZ, ...saved?.biz?.mother },
+  });
+  const updateBiz = (who, patch) => setBiz(prev => ({ ...prev, [who]: { ...prev[who], ...patch } }));
   const [det, setDet] = useState(false);
   const [workspace, setWorkspace] = useState('household');
 
@@ -1152,10 +1199,10 @@ function App() {
     if (!window.__saveTaxSettings) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
-      window.__saveTaxSettings({ fM, mM, children, nextId, stl, cg, fRatio, mRatio });
+      window.__saveTaxSettings({ fM, mM, children, nextId, stl, cg, fRatio, mRatio, biz });
     }, 1500);
     return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-  }, [fM, mM, children, nextId, stl, cg, fRatio, mRatio]);
+  }, [fM, mM, children, nextId, stl, cg, fRatio, mRatio, biz]);
 
   // Auto-select best year on load
   useEffect(() => {
@@ -1481,8 +1528,11 @@ function App() {
     const ages = children.map(c => c.age);
     const nK = ages.length, nT = ages.filter(a => a >= 0 && a < 3).length;
 
-    const calc = (monthly, isMother) => {
-      const annual = monthly * 12;
+    const calc = (monthly, isMother, profit = 0) => {
+      const salary = monthly * 12;
+      const se = profit > 0 ? selfEmployedNI(profit, salary, taxParams.year) : { total: 0, deduction: 0 };
+      // Taxable earned income. A business loss of this year is set against the salary (s.28).
+      const annual = Math.max(0, Math.round(salary + profit - se.deduction));
       const baseP = isMother ? 2.75 : 2.25;
       const childP = ages.reduce((s, a) => s + childCreditPoints(a, taxParams.year)[isMother ? 'mother' : 'father'], 0);
       const totalP = baseP + childP;
@@ -1501,17 +1551,21 @@ function App() {
       const workTaxAfterWorkOnly = Math.max(0, tax - workOnlyCr);
       const workOnlyLost = Math.max(0, workOnlyCr - tax);  // נקודות ילדים/יישוב שמתאדות
       const unused = Math.max(0, baseCr - workTaxAfterWorkOnly);  // זמין לקיזוז מס רווח הון
-      const wg = calcGrant(monthly, nK);
-      const tg = calcToddler(monthly, nT, nK);
-      return { annual, baseP, childP, totalP, baseCr, childCr, sCredit, workOnlyCr, workOnlyLost, pVal, totalCr, tax, unused, wg, tg };
+      const earnedMonthly = Math.max(0, monthly + profit / 12); // the grant looks at salary and business together
+      const wg = calcGrant(earnedMonthly, nK);
+      const tg = calcToddler(earnedMonthly, nT, nK);
+      const taxDue = Math.max(0, tax - totalCr);
+      // What the business itself adds: this calculation against the same one without it.
+      const biz = profit ? { profit, ni: se.total, extraTax: taxDue - calc(monthly, isMother).taxDue } : null;
+      return { taxDue, biz, earnedMonthly, annual, baseP, childP, totalP, baseCr, childCr, sCredit, workOnlyCr, workOnlyLost, pVal, totalCr, tax, unused, wg, tg };
     };
 
-    const f = calc(fM, false), m = calc(mM, true);
+    const f = calc(fM, false, bizProfit(biz.father)), m = calc(mM, true, bizProfit(biz.mother));
     const gains = householdGains(f, m, cg);
     const hGrant = f.wg.grant + m.wg.grant + f.tg + m.tg;
 
     return { f, m, gains, hGrant, nK, nT, ages };
-  }, [fM, mM, children, stl, cg, taxParams]);
+  }, [fM, mM, biz, children, stl, cg, taxParams]);
 
   const fm = n => n.toLocaleString("he-IL");
   const gainsOwnerLabel = r.gains.owner === 'mother' ? 'האם' : 'האב';
@@ -1549,7 +1603,7 @@ function App() {
       </nav>
 
       <section className="tax-kpi-strip" aria-label="תמונת מצב שנתית">
-        <article><span>הכנסה שנתית</span><strong>{fm((fM + mM) * 12)} ₪</strong><small>שני בני הזוג</small></article>
+        <article><span>הכנסה שנתית</span><strong>{fm((fM + mM) * 12 + bizProfit(biz.father) + bizProfit(biz.mother))} ₪</strong><small>{r.f.biz || r.m.biz ? "שכר ורווח מעסק, שני בני הזוג" : "שני בני הזוג"}</small></article>
         <article><span>זיכוי זמין</span><strong>{fm(r.gains.unused)} ₪</strong><small>לקיזוז רווחי הון</small></article>
         <article><span>מענקים משוערים</span><strong>{fm(r.hGrant)} ₪</strong><small>לשנה</small></article>
         <article><span>מימוש אופטימלי</span><strong>{fm(r.gains.optimal)} ₪</strong><small>לניצול מלוא הזיכוי</small></article>
@@ -1672,6 +1726,48 @@ function App() {
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Self-employed income */}
+          <div className="tax-subpanel tax-self-employed" style={{ marginTop: 10, padding: "12px 14px", background: "rgba(140,80,200,0.08)", borderRadius: 10, border: "1px solid rgba(140,80,200,0.2)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: "#c0a0d8" }}>הכנסה כעצמאי/ת</span>
+              <InfoTip text="סכומים לשנה שלמה, בלי מע״מ. הרווח מתווסף לשכר, ומחושבים עליו מס הכנסה, ביטוח לאומי וביטוח בריאות." />
+            </div>
+            <div className="tax-person-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              {[['father', '👨 אב', r.f], ['mother', '👩 אם', r.m]].map(([who, lbl, d]) => (
+                <div key={who}>
+                  <Tog label={`${lbl} עצמאי/ת`} active={biz[who].on} onClick={() => updateBiz(who, { on: !biz[who].on })} />
+                  {biz[who].on && (
+                    <div style={{ marginTop: 10 }}>
+                      {[['revenue', 'הכנסות לשנה'], ['expenses', 'הוצאות מוכרות לשנה']].map(([field, name]) => (
+                        <label key={field} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12, color: "hsl(215, 12%, 52%)", marginBottom: 6 }}>
+                          {name}
+                          <input type="number" dir="ltr" inputMode="numeric" min="0" step="1000" placeholder="0" value={biz[who][field] || ''}
+                            onChange={e => updateBiz(who, { [field]: Math.max(0, Number(e.target.value) || 0) })}
+                            style={{ width: 110, background: "rgba(0,0,0,0.3)", border: "1px solid rgba(255,255,255,0.15)", color: "hsl(210, 20%, 92%)", borderRadius: 6, padding: "5px 8px", fontSize: 13, fontFamily: "inherit" }} />
+                        </label>
+                      ))}
+                      {d.biz && (
+                        <div style={{ marginTop: 10 }}>
+                          <R label={d.biz.profit < 0 ? "הפסד" : "רווח לפני מס"} color="var(--product-text)" amount={shekels(d.biz.profit)} />
+                          <R label="ביטוח לאומי ובריאות" color="var(--product-text)" amount={shekels(-d.biz.ni)} />
+                          <R label={d.biz.extraTax < 0 ? "חיסכון במס הכנסה" : "תוספת מס הכנסה"} color="var(--product-text)" amount={shekels(-d.biz.extraTax)} />
+                          <R label="נשאר אחרי מס" color="var(--product-text)" amount={shekels(d.biz.profit - d.biz.ni - d.biz.extraTax)} bold />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+            {(biz.father.on || biz.mother.on) && (
+              <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", marginTop: 10, lineHeight: 1.6 }}>
+                אם ההכנסה מהעסק כבר נכללת בסכום החודשי למעלה, הורידו אותה משם כדי שלא תיספר פעמיים.
+                לא נכללו כאן הפקדות לפנסיה ולקרן השתלמות, ודמי הביטוח המינימליים כשההכנסה נמוכה מאוד.
+                {taxParams.year > SE_NI_LAST_YEAR && ` שיעורי הביטוח הלאומי הם של ${SE_NI_LAST_YEAR}.`}
+              </div>
+            )}
           </div>
 
           {/* Payslip Upload */}
@@ -2017,12 +2113,12 @@ function App() {
             <Tog label="ישוב מזכה" active={stl} onClick={() => setStl(!stl)} />
           </div>
           <div style={{ marginTop: 12 }}>
-            <Sl label="רווחי הון צבורים לממש" value={cg} onChange={setCg} min={0} max={500000} step={5000} suf="₪" tip="נרשם כולו אצל בעל/ת השכר הגבוה, גם בחשבון משותף" wide />
+            <Sl label="רווחי הון צבורים לממש" value={cg} onChange={setCg} min={0} max={500000} step={5000} suf="₪" tip="נרשם כולו אצל מי שהכנסתו מעבודה או מעסק גבוהה יותר, גם בחשבון משותף" wide />
           </div>
         </section>
 
         {/* TAX BRACKET WATERFALL */}
-        <TaxBracketWaterfall fatherAnnual={fM * 12} motherAnnual={mM * 12} brackets={taxParams.brackets} />
+        <TaxBracketWaterfall fatherAnnual={r.f.annual} motherAnnual={r.m.annual} brackets={taxParams.brackets} />
 
         {/* CREDIT POINTS */}
         <section className="tax-panel tax-view tax-view--credits tax-credits" style={{ background: "rgba(255,255,255,0.035)", borderRadius: 14, border: "1px solid rgba(255,255,255,0.07)", padding: "18px", marginBottom: 16 }}>
@@ -2034,7 +2130,7 @@ function App() {
             </span>
           </div>
           <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", marginBottom: 12, lineHeight: 1.5 }}>
-            לפי הפקודה (סע' 11, 40) — נקודות ילדים וזיכוי יישוב מזכה מקזזים <strong>רק מס על הכנסה מיגיעה אישית</strong>. רק נק' תושב/אישה מקזזות גם רווחי הון, ורק אצל בן הזוג שהשכר שלו גבוה יותר: אצלו נרשמים כל רווחי ההון של הזוג (סע' 66).
+            לפי הפקודה (סע' 11, 40) — נקודות ילדים וזיכוי יישוב מזכה מקזזים <strong>רק מס על הכנסה מיגיעה אישית</strong>. רק נק' תושב/אישה מקזזות גם רווחי הון, ורק אצל בן הזוג שהכנסתו מעבודה או מעסק גבוהה יותר: אצלו נרשמים כל רווחי ההון של הזוג (סע' 66).
           </div>
           <div className="tax-person-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             {[{ d: r.f, who: "father", icon: "👨", clr: "#7ab8e0", lbl: "האב", base: "2.25 (תושב)" },
@@ -2079,8 +2175,8 @@ function App() {
         <section className="tax-panel tax-view tax-view--credits tax-grants" style={{ background: "rgba(255,255,255,0.035)", borderRadius: 14, border: "1px solid rgba(255,255,255,0.07)", padding: "18px", marginBottom: 16 }}>
           <h2 className="tax-panel__title" style={{ fontSize: 15, fontWeight: 700, color: "hsl(142, 60%, 50%)", margin: "0 0 12px" }}>🎁 מענק עבודה</h2>
           <div className="tax-person-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            {[{ d: r.f, m: fM, icon: "👨", clr: "#7ab8e0", lbl: "האב" },
-              { d: r.m, m: mM, icon: "👩", clr: "#d898c8", lbl: "האם" }].map(({ d, m: mo, icon, clr, lbl }) => (
+            {[{ d: r.f, m: r.f.earnedMonthly, icon: "👨", clr: "#7ab8e0", lbl: "האב" },
+              { d: r.m, m: r.m.earnedMonthly, icon: "👩", clr: "#d898c8", lbl: "האם" }].map(({ d, m: mo, icon, clr, lbl }) => (
               <div className="tax-person-card" key={lbl} style={{ background: "rgba(0,0,0,0.2)", borderRadius: 10, padding: 14 }}>
                 <div style={{ fontSize: 13, fontWeight: 700, color: clr, marginBottom: 8 }}>{icon} {lbl}</div>
                 {d.wg.ok ? (
@@ -2125,9 +2221,9 @@ function App() {
             ))}
           </div>
           <p style={{ fontSize: 12, color: "hsl(215, 12%, 52%)", lineHeight: 1.6, margin: "0 0 14px" }}>
-            {fM === mM
-              ? "כל רווח ההון של הזוג נרשם אצל בעל/ת השכר הגבוה (סע' 66). כאן השכר זהה, והחישוב מניח שזה האב."
-              : `כל רווח ההון נרשם אצל ${gainsOwnerLabel}, כי השכר השנתי שם גבוה יותר (סע' 66). זה לא תלוי בשאלה על שם מי החשבון.`}
+            {r.f.annual === r.m.annual
+              ? "כל רווח ההון של הזוג נרשם אצל מי שהכנסתו מעבודה או מעסק גבוהה יותר (סע' 66). כאן ההכנסות זהות, והחישוב מניח שזה האב."
+              : `כל רווח ההון נרשם אצל ${gainsOwnerLabel}, כי ההכנסה השנתית מעבודה ומעסק שם גבוהה יותר (סע' 66). זה לא תלוי בשאלה על שם מי החשבון.`}
             {r.gains.lost > 0 && <> זיכוי של {fm(r.gains.lost)} ₪ אצל {gainsOtherLabel} נשאר פנוי ואי אפשר להעביר אותו.</>}
           </p>
           <div className="tax-optimal-callout" style={{ padding: "14px 16px", borderRadius: 10, background: "linear-gradient(135deg,rgba(76,175,80,0.1),rgba(76,175,80,0.03))", border: "1px solid rgba(76,175,80,0.25)" }}>
