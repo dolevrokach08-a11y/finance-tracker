@@ -154,10 +154,44 @@ function selfEmployedNI(profit, salaryAnnual, year) {
   return { ni, health, total: Math.round(ni + health), deduction: ni * d, base };
 }
 
+// "עצמאי שאינו עונה להגדרה": too few hours and too little income to count as self-employed.
+// The Institute treats the profit as income not from work: exempt up to 25% of the average
+// wage, and only the excess is charged, stacked on top of any salary. 2026 figures; source:
+// btl.gov.il rates page for "בעלי הכנסה שלא מעבודה".
+const NOT_SE = { exempt: 3442, niLow: 0.0692, niHigh: 0.07, health: 0.0517 };
+// Half the average wage a month makes a person self-employed whatever the hours.
+const SE_BY_INCOME = 6885;
+function notSelfEmployedNI(profit, salaryAnnual) {
+  const p = SE_NI_PARAMS[SE_NI_LAST_YEAR];
+  const room = Math.max(0, p.cap * 12 - salaryAnnual);
+  const base = Math.min(Math.max(0, profit - NOT_SE.exempt * 12), room);
+  const low = Math.min(base, Math.max(0, p.reduced * 12 - salaryAnnual));
+  const ni = low * NOT_SE.niLow + (base - low) * NOT_SE.niHigh;
+  const health = base * NOT_SE.health;
+  return { ni, health, total: Math.round(ni + health), deduction: ni * SE_NI_DEDUCTIBLE, base };
+}
+
 // The yearly profit a business entry stands for. Switched off counts as no business, but
 // what was typed is kept. Expenses above revenue give a negative profit: a loss.
-const EMPTY_BIZ = { on: false, revenue: 0, expenses: 0 };
-const bizProfit = (b) => b && b.on ? (Number(b.revenue) || 0) - (Number(b.expenses) || 0) : 0;
+// A micro business (עוסק זעיר) deducts a flat 30% of revenue instead of its expenses.
+const MICRO_EXPENSES = 0.30;
+const MICRO_CEILING = 122833; // yearly revenue, 2026
+const EMPTY_BIZ = { on: false, revenue: 0, expenses: 0, micro: false, notSE: false };
+// Above the ceiling the flat deduction is not available and typed expenses count again.
+const isMicro = (b) => !!b.micro && (Number(b.revenue) || 0) <= MICRO_CEILING;
+const bizProfit = (b) => {
+  if (!b || !b.on) return 0;
+  const revenue = Number(b.revenue) || 0;
+  return isMicro(b) ? Math.round(revenue * (1 - MICRO_EXPENSES)) : revenue - (Number(b.expenses) || 0);
+};
+// Contributions by status. The 30% of a micro business already covers National Insurance,
+// so nothing more comes off its income tax.
+function bizNI(b, salaryAnnual, year) {
+  const profit = bizProfit(b);
+  const exemptStatus = !!b.notSE && profit < SE_BY_INCOME * 12;
+  const r = exemptStatus ? notSelfEmployedNI(profit, salaryAnnual) : selfEmployedNI(profit, salaryAnnual, year);
+  return isMicro(b) ? { ...r, deduction: 0 } : r;
+}
 
 function calcTax(annual, brackets = TAX_BRACKETS) {
   let tax = 0, prev = 0;
@@ -1528,9 +1562,10 @@ function App() {
     const ages = children.map(c => c.age);
     const nK = ages.length, nT = ages.filter(a => a >= 0 && a < 3).length;
 
-    const calc = (monthly, isMother, profit = 0) => {
+    const calc = (monthly, isMother, business = null) => {
       const salary = monthly * 12;
-      const se = profit > 0 ? selfEmployedNI(profit, salary, taxParams.year) : { total: 0, deduction: 0 };
+      const profit = business ? bizProfit(business) : 0;
+      const se = profit > 0 ? bizNI(business, salary, taxParams.year) : { total: 0, deduction: 0 };
       // Taxable earned income. A business loss of this year is set against the salary (s.28).
       const annual = Math.max(0, Math.round(salary + profit - se.deduction));
       const baseP = isMother ? 2.75 : 2.25;
@@ -1560,7 +1595,7 @@ function App() {
       return { taxDue, biz, earnedMonthly, annual, baseP, childP, totalP, baseCr, childCr, sCredit, workOnlyCr, workOnlyLost, pVal, totalCr, tax, unused, wg, tg };
     };
 
-    const f = calc(fM, false, bizProfit(biz.father)), m = calc(mM, true, bizProfit(biz.mother));
+    const f = calc(fM, false, biz.father), m = calc(mM, true, biz.mother);
     const gains = householdGains(f, m, cg);
     const hGrant = f.wg.grant + m.wg.grant + f.tg + m.tg;
 
@@ -1740,7 +1775,11 @@ function App() {
                   <Tog label={`${lbl} עצמאי/ת`} active={biz[who].on} onClick={() => updateBiz(who, { on: !biz[who].on })} />
                   {biz[who].on && (
                     <div style={{ marginTop: 10 }}>
-                      {[['revenue', 'הכנסות לשנה'], ['expenses', 'הוצאות מוכרות לשנה']].map(([field, name]) => (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+                        <Tog label="עוסק זעיר" active={biz[who].micro} onClick={() => updateBiz(who, { micro: !biz[who].micro })} />
+                        <Tog label="לא עונה להגדרת עצמאי" active={biz[who].notSE} onClick={() => updateBiz(who, { notSE: !biz[who].notSE })} />
+                      </div>
+                      {[['revenue', 'הכנסות לשנה'], ...(isMicro(biz[who]) ? [] : [['expenses', 'הוצאות מוכרות לשנה']])].map(([field, name]) => (
                         <label key={field} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12, color: "hsl(215, 12%, 52%)", marginBottom: 6 }}>
                           {name}
                           <input type="number" dir="ltr" inputMode="numeric" min="0" step="1000" placeholder="0" value={biz[who][field] || ''}
@@ -1748,10 +1787,24 @@ function App() {
                             style={{ width: 110, background: "rgba(0,0,0,0.3)", border: "1px solid rgba(255,255,255,0.15)", color: "hsl(210, 20%, 92%)", borderRadius: 6, padding: "5px 8px", fontSize: 13, fontFamily: "inherit" }} />
                         </label>
                       ))}
+                      {biz[who].micro && (
+                        <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", lineHeight: 1.6 }}>
+                          {!isMicro(biz[who])
+                            ? `ההכנסות מעל התקרה לעוסק זעיר, ${fm(MICRO_CEILING)} ₪ לשנה, ולכן הניכוי הקבוע לא חל ויש להזין הוצאות.`
+                            : "ההוצאות מחושבות כ-30% מההכנסות, במקום הוצאות בפועל."}
+                        </div>
+                      )}
+                      {biz[who].notSE && (
+                        <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", lineHeight: 1.6 }}>
+                          {bizProfit(biz[who]) >= SE_BY_INCOME * 12
+                            ? `ברווח של ${fm(SE_BY_INCOME)} ₪ לחודש ומעלה עונים להגדרת עצמאי, ולכן חושבו דמי ביטוח רגילים.`
+                            : `רווח עד ${fm(NOT_SE.exempt * 12)} ₪ לשנה פטור מדמי ביטוח. רק מה שמעליו מחויב.`}
+                        </div>
+                      )}
                       {d.biz && (
                         <div style={{ marginTop: 10 }}>
                           <R label={d.biz.profit < 0 ? "הפסד" : "רווח לפני מס"} color="var(--product-text)" amount={shekels(d.biz.profit)} />
-                          <R label="ביטוח לאומי ובריאות" color="var(--product-text)" amount={shekels(-d.biz.ni)} />
+                          <R label="ביטוח לאומי ובריאות לשנה" color="var(--product-text)" amount={shekels(-d.biz.ni)} />
                           <R label={d.biz.extraTax < 0 ? "חיסכון במס הכנסה" : "תוספת מס הכנסה"} color="var(--product-text)" amount={shekels(-d.biz.extraTax)} />
                           <R label="נשאר אחרי מס" color="var(--product-text)" amount={shekels(d.biz.profit - d.biz.ni - d.biz.extraTax)} bold />
                         </div>
@@ -1765,7 +1818,9 @@ function App() {
               <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", marginTop: 10, lineHeight: 1.6 }}>
                 אם ההכנסה מהעסק כבר נכללת בסכום החודשי למעלה, הורידו אותה משם כדי שלא תיספר פעמיים.
                 לא נכללו כאן הפקדות לפנסיה ולקרן השתלמות, ודמי הביטוח המינימליים כשההכנסה נמוכה מאוד.
+                {' '}דמי הביטוח הם החיוב הסופי לפי הרווח בפועל. במהלך השנה משלמים מקדמות, וההפרש מוחזר או מושלם אחרי השומה.
                 {taxParams.year > SE_NI_LAST_YEAR && ` שיעורי הביטוח הלאומי הם של ${SE_NI_LAST_YEAR}.`}
+                {taxParams.year < 2026 && (biz.father.micro || biz.mother.micro || biz.father.notSE || biz.mother.notSE) && " הסכומים לעוסק זעיר ולמי שלא עונה להגדרה הם של 2026."}
               </div>
             )}
           </div>
