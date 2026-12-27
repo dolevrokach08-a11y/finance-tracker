@@ -457,12 +457,14 @@ a { color: var(--accent); }
             window.__portfolioHoldings = Array.isArray(portfolioData.holdings) ? portfolioData.holdings : [];
             window.__portfolioPurchases = Array.isArray(portfolioData.purchases) ? portfolioData.purchases : [];
             window.__portfolioSales = Array.isArray(portfolioData.sales) ? portfolioData.sales : [];
+            window.__portfolioBonds = Array.isArray(portfolioData.bonds) ? portfolioData.bonds : [];
             window.__portfolioSplits = Array.isArray(portfolioData.splits) ? portfolioData.splits : [];
             window.__portfolioRates = portfolioData.rates || {};
           } else {
             window.__portfolioHoldings = [];
             window.__portfolioPurchases = [];
             window.__portfolioSales = [];
+            window.__portfolioBonds = [];
             window.__portfolioSplits = [];
             window.__portfolioRates = {};
           }
