@@ -29,7 +29,7 @@ const env = {
   },
 };
 const T = new Function(...Object.keys(env), src.slice(from, to) +
-  '; return { publishedCPIKey, parseCBSCPIData, getCPIForDate, getFXForDate, realGain, calcSimulatedTax, totalSimulatedTax, fetchCPIMap, fetchFXMap };')(...Object.values(env));
+  '; return { publishedCPIKey, parseCBSCPIData, getCPIForDate, getFXForDate, realGain, calcSimulatedTax, totalSimulatedTax, sellUnits, sellForTax, fetchCPIMap, fetchFXMap };')(...Object.values(env));
 
 let failed = 0;
 const check = (label, got, want) => {
@@ -91,6 +91,40 @@ check('rates did not load: dropped, not guessed', r.fxMissing, ['USD']);
 const rows = [{ flatGain: 1000, realGain: 800 }, { flatGain: -400, realGain: -200 }, { flatGain: 100, realGain: 300 }];
 check('losses offset gains, and the saving is the difference shown', T.totalSimulatedTax(rows), { flat: 175, real: 225, savings: -50 });
 check('a net loss owes nothing', T.totalSimulatedTax([{ flatGain: -10, realGain: -10 }]), { flat: 0, real: 0, savings: 0 });
+
+// ---- from a tax amount back to the sale ----
+// Two lots at today's 15: the older cost 10 (gain 5 a unit), the newer 13 (gain 2 a unit).
+const plain = { currency: 'ILS', currentPrice: 15 };
+const two = run(plain, [lot('2026-01-20', 10, 100, 'ILS'), lot('2026-02-20', 13, 100, 'ILS')]).soldLots;
+const inv = (lots, tax) => { const x = T.sellForTax(lots, tax); return [x.reached, r2(x.sale.units), r2(x.sale.proceeds), r2(x.sale.tax)]; };
+check('inside the first lot: 100 tax is 400 gain, 80 units', inv(two, 100), [true, 80, 1200, 100]);
+check('into the second lot: 150 tax is 600 gain, 100 + 50 units', inv(two, 150), [true, 150, 2250, 150]);
+check('exactly the whole holding', inv(two, 175), [true, 200, 3000, 175]);
+check('more than the holding can give: says so, with the most there is', inv(two, 176), [false, 200, 3000, 175]);
+check('rounded down to whole units, never past the target', inv(two, 101), [true, 80, 1200, 100]);
+check('less than one unit makes', inv(two, 1), [true, 0, 0, 0]);
+check('fractional holdings are sold in fractions', inv(run(plain, [lot('2026-01-20', 10, 10.5, 'ILS')]).soldLots, 1), [true, 0.8, 12, 1]);
+const lossFirst = run(plain, [lot('2026-01-20', 17, 100, 'ILS'), lot('2026-02-20', 10, 100, 'ILS')]).soldLots;
+check('an older losing lot is offset first: -200, then 5 a unit', inv(lossFirst, 50), [true, 180, 2700, 50]);
+const lossLast = run(plain, [lot('2026-01-20', 10, 100, 'ILS'), lot('2026-02-20', 17, 100, 'ILS')]).soldLots;
+check('a newer losing lot lowers the tax: the highest is before it', inv(lossLast, 200), [false, 100, 1500, 125]);
+check('a losing holding makes no tax', inv(run(plain, [lot('2026-01-20', 20, 100, 'ILS')]).soldLots, 100), [false, 0, 0, 0]);
+const dollars = run(usd, [lot('2026-09-24', 10, 100, 'USD')], { USD: 5 }).soldLots;
+check('dollars: 10 real shekels a unit, not 20 with the exchange rate', inv(dollars, 100), [true, 40, 2400, 100]);
+const mixed = run(ils, [lot('2026-01-20', 9, 37, 'ILS'), lot('2026-02-20', 16, 21, 'ILS'), lot('2026-03-20', 11, 64, 'ILS')]);
+const all = T.sellUnits(mixed.soldLots, 1e9);
+check('selling everything matches the table', [r2(all.realGain), r2(all.flatGain), all.units], [r2(mixed.realGain), r2(mixed.flatGain), 122]);
+// Against a plain search over every possible sale.
+let worst = [];
+for (const lots of [two, lossFirst, lossLast, mixed.soldLots]) for (let tax = 1; tax < 180; tax += 3.7) {
+  const total = lots.reduce((s, l) => s + l.shares, 0);
+  let first = -1;
+  for (let n = 1; n <= total && first < 0; n++) if (T.sellUnits(lots, n).tax >= tax - 1e-6) first = n;
+  const x = T.sellForTax(lots, tax), exact = first > 0 && Math.abs(T.sellUnits(lots, first).tax - tax) < 1e-6;
+  if (x.reached !== first > 0 || (x.reached && x.sale.units !== (exact ? first : first - 1))) worst.push([tax, x.sale.units, first]);
+}
+check('agrees with trying every number of units', worst, []);
+check('a lot with no cost is reported', run(plain, [lot('2026-01-20', 0, 5, 'ILS')]).costMissing, true);
 
 // ---- fetching ----
 const key = 'cpi_data_v5', now = T.publishedCPIKey(new Date().toISOString().slice(0, 10));

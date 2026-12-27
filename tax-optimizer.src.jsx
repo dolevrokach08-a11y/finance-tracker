@@ -932,6 +932,7 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
   };
 
   let totalGainFlat = 0, totalGainReal = 0;
+  const soldLots = []; let costMissing = false;  // lot by lot, oldest first, for sellForTax
   const adjustmentType = currency === 'ILS' ? (holding.isCPIIndexed ? 'cpi' : 'none') : 'fx';
 
   const fallbackCost = Number(holding.costBasis || 0);  // עלות ממוצעת ללוטים חסרי price
@@ -944,6 +945,7 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
     const lotCurrency = lot.currency || currency;
     const lotPrice = Number(lot.price) > 0 ? Number(lot.price) : fallbackCost;
     const sharesUsed = lot.remaining;
+    if (lotPrice === 0 && sharesUsed > 0) costMissing = true;
     if (lotPrice === 0 || sharesUsed <= 0) continue;
     const day = /^\d{4}-\d{2}-\d{2}/.test(lot.date) ? String(lot.date).slice(0, 10) : null;
 
@@ -952,7 +954,8 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
     const proceeds = currentPrice * fxSell * sharesUsed;
 
     // The broker-style gain, as the portfolio page shows it: today's rate on both sides.
-    totalGainFlat += (currentPrice - lotPrice) * fxSell * sharesUsed;
+    const lotFlat = (currentPrice - lotPrice) * fxSell * sharesUsed;
+    totalGainFlat += lotFlat;
 
     // A lot with no date cannot be indexed, so its cost stays as it is.
     let fxBuy = fxSell, indexRatio = 1;
@@ -967,7 +970,9 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
       if (bought) indexRatio = latest.value / bought;
       else cpiMissing = true;
     }
-    totalGainReal += realGain(proceeds, lotPrice * fxBuy * sharesUsed, indexRatio);
+    const lotReal = realGain(proceeds, lotPrice * fxBuy * sharesUsed, indexRatio);
+    totalGainReal += lotReal;
+    soldLots.push({ shares: sharesUsed, proceeds, flatGain: lotFlat, realGain: lotReal });
   }
 
   return {
@@ -975,6 +980,7 @@ function calcSimulatedTax(holding, remainingLots, cpiMap, fxMap, currentRates) {
     // caller's to take.
     flatGain: totalGainFlat,
     realGain: totalGainReal,
+    soldLots, costMissing,
     adjustmentType,                  // 'cpi' | 'fx' | 'none' — for UI badge
     lotsFromHistory: remainingLots.length > 0,
     cpiMissing,
@@ -991,6 +997,43 @@ function totalSimulatedTax(rows) {
   const net = key => Math.max(0, rows.reduce((sum, r) => sum + r[key], 0)) * CAPITAL_GAINS_RATE;
   const flat = Math.round(net('flatGain')), real = Math.round(net('realGain'));
   return { flat, real, savings: flat - real };
+}
+
+// What selling this many units gives, oldest lots first, as the tax law orders them.
+function sellUnits(lots, units) {
+  const sum = { units: 0, proceeds: 0, flatGain: 0, realGain: 0 };
+  for (const lot of lots) {
+    const used = Math.min(units - sum.units, lot.shares);
+    if (used <= 0) break;
+    const part = used / lot.shares;
+    sum.units += used;
+    sum.proceeds += lot.proceeds * part;
+    sum.flatGain += lot.flatGain * part;
+    sum.realGain += lot.realGain * part;
+  }
+  return { ...sum, tax: Math.max(0, sum.realGain) * CAPITAL_GAINS_RATE, flatTax: Math.max(0, sum.flatGain) * CAPITAL_GAINS_RATE };
+}
+
+// The other direction: the smallest sale whose real tax comes to a given amount. Lots have
+// different costs, so the gain per unit changes along the way and there is no single ratio.
+// Units are rounded down, so the tax never passes the target. When no sale gets that far,
+// `sale` is the one with the highest tax there is.
+function sellForTax(lots, targetTax) {
+  const need = targetTax / CAPITAL_GAINS_RATE;
+  const whole = lots.every(l => Number.isInteger(l.shares));
+  const step = whole ? 1 : 10000;
+  let units = 0, gain = 0, peakGain = 0, peakUnits = 0;
+  for (const lot of lots) {
+    if (lot.realGain > 0 && gain + lot.realGain >= need - 1e-6) {
+      const exact = units + Math.min(1, (need - gain) / lot.realGain) * lot.shares;
+      const rounded = Math.floor(exact * step + 1e-6) / step;
+      return { reached: true, whole, sale: sellUnits(lots, rounded) };
+    }
+    units += lot.shares;
+    gain += lot.realGain;
+    if (gain > peakGain) { peakGain = gain; peakUnits = units; }
+  }
+  return { reached: false, whole, sale: sellUnits(lots, peakUnits) };
 }
 
 // ====================================================================
@@ -1130,6 +1173,8 @@ function App() {
   const [cpiLoading, setCpiLoading] = useState(false);
   const [cpiError, setCpiError] = useState('');
   const [cpiExpanded, setCpiExpanded] = useState(false);
+  const [sellSymbol, setSellSymbol] = useState('');
+  const [sellTax, setSellTax] = useState('');
 
   const runCPISim = useCallback(async () => {
     setCpiLoading(true);
@@ -1175,14 +1220,14 @@ function App() {
       const priced = holdings
         .map(h => {
           const lots = getRemainingLots(purchases, sales, h.symbol);
-          const { flatGain, realGain, lotsFromHistory, adjustmentType, cpiMissing, fxMissing, fxLate, fxSources } =
+          const { flatGain, realGain, soldLots, costMissing, lotsFromHistory, adjustmentType, cpiMissing, fxMissing, fxLate, fxSources } =
             calcSimulatedTax(h, lots, cpiMap, fxMap, rates);
           const own = currentFX(h.currency, rates, fxMap);
           const totalValueILS = own.rate === null ? 0
             : Number(h.currentPrice || 0) * Number(h.shares || 0) * own.rate;
           const missing = [...new Set([...(fxMissing || []), ...(own.rate === null ? [h.currency] : [])])];
           const sources = [...(fxSources || []), ...(own.source && own.source !== 'ils' ? [[h.currency, own.source]] : [])];
-          return { symbol: h.symbol, isCPIIndexed: !!h.isCPIIndexed, currency: h.currency,
+          return { symbol: h.symbol, soldLots, costMissing, price: Number(h.currentPrice || 0), shares: Number(h.shares || 0), isCPIIndexed: !!h.isCPIIndexed, currency: h.currency,
             adjustmentType: adjustmentType || 'none',
             flatGain, realGain, cpiMissing, fxLate, totalValueILS: Math.round(totalValueILS), lotsFromHistory,
             fxMissing: missing, fxSources: sources };
@@ -2416,6 +2461,56 @@ function App() {
                   <div style={{ fontSize: 20, fontWeight: 800, color: savingColor(cpiSim.totals.savings) }}>{shekels(cpiSim.totals.savings, true)}</div>
                 </div>
               </div>
+
+              {/* From a tax amount back to the sale */}
+              {(() => {
+                const row = cpiSim.rows.find(x => x.symbol === sellSymbol);
+                const target = Number(sellTax) || 0;
+                const res = row && target > 0 && !row.costMissing ? sellForTax(row.soldLots, target) : null;
+                const units = n => <bdi dir="ltr">{n.toLocaleString('en-US', { maximumFractionDigits: 4 })}</bdi>;
+                const known = row ? row.soldLots.reduce((sum, l) => sum + l.shares, 0) : 0;
+                const field = { width: 150, maxWidth: "100%", background: "rgba(0,0,0,0.3)", border: "1px solid rgba(255,255,255,0.15)", color: "hsl(210, 20%, 92%)", borderRadius: 6, padding: "5px 8px", fontSize: 13, fontFamily: "inherit" };
+                const line = { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12, color: "hsl(215, 12%, 52%)", marginBottom: 6 };
+                const note = { fontSize: 12, color: "hsl(215, 12%, 52%)", marginTop: 10, lineHeight: 1.6 };
+                return (
+                  <div className="tax-subpanel tax-sell-for-tax" style={{ marginBottom: 14, padding: "12px 14px", background: "rgba(100,180,255,0.06)", borderRadius: 10, border: "1px solid rgba(100,180,255,0.2)" }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "hsl(210,70%,65%)", marginBottom: 10 }}>כמה למכור לפי סכום מס</div>
+                    <label style={line}>
+                      נייר ערך
+                      <select value={row ? sellSymbol : ''} onChange={e => setSellSymbol(e.target.value)} style={field}>
+                        <option value="">בחירה</option>
+                        {cpiSim.rows.map(x => <option key={x.symbol} value={x.symbol}>{x.symbol}</option>)}
+                      </select>
+                    </label>
+                    <label style={line}>
+                      מס ריאלי רצוי, ב-₪
+                      <input type="number" dir="ltr" inputMode="numeric" min="0" step="100" placeholder="0" value={sellTax}
+                        onChange={e => setSellTax(e.target.value)} style={field} />
+                    </label>
+                    {row?.costMissing && <div style={note}>אין מחיר קנייה לחלק מהיחידות של הנייר הזה, ולכן אי אפשר לחשב.</div>}
+                    {res && res.sale.tax === 0 && !res.reached && <div style={note}>במחיר הנוכחי אין בנייר הזה רווח ריאלי, ולכן מכירה שלו לא תיצור מס.</div>}
+                    {res && res.reached && res.sale.units === 0 && <div style={note}>מכירה של יחידה אחת כבר יוצרת מס של {shekels(sellUnits(row.soldLots, 1).tax)}, יותר מהסכום שביקשת.</div>}
+                    {res && res.sale.units > 0 && (
+                      <div style={{ marginTop: 10 }}>
+                        {!res.reached && <div style={{ ...note, marginTop: 0, marginBottom: 8 }}>אי אפשר להגיע לסכום הזה בנייר הזה. המס הגבוה ביותר האפשרי הוא {shekels(res.sale.tax)}, במכירה הבאה:</div>}
+                        <R label="סכום המימוש" color="var(--product-text)" amount={shekels(res.sale.proceeds)} />
+                        {row.currency && row.currency !== 'ILS' && <R label={`סכום המימוש ב-${row.currency}`} color="var(--product-text)" amount={<bdi dir="ltr">{(res.sale.units * row.price).toLocaleString('en-US', { maximumFractionDigits: 0 })}</bdi>} />}
+                        <R label="יחידות למכירה" color="var(--product-text)" amount={<>{units(res.sale.units)} מתוך {units(row.shares)}</>} />
+                        <R label="רווח ריאלי חייב" color="var(--product-text)" amount={shekels(res.sale.realGain)} />
+                        <R label="מס ריאלי" color="var(--product-text)" amount={shekels(res.sale.tax)} />
+                        <R label="מס לפי 25% פשוט" color="var(--product-text)" amount={shekels(res.sale.flatTax)} />
+                        <R label="נשאר אחרי מס ריאלי" color="var(--product-text)" amount={shekels(res.sale.proceeds - res.sale.tax)} bold />
+                        <div style={{ ...note, fontSize: 11 }}>
+                          {row.lotsFromHistory ? "היחידות שנקנו ראשונות נמכרות ראשונות, ולכן הסכום אינו יחסי לכל ההחזקה." : "אין היסטוריית קניות לנייר הזה, ולכן החישוב לפי עלות ממוצעת."}
+                          {res.whole && res.reached && " מספר היחידות מעוגל כלפי מטה, ולכן המס יכול לצאת מעט נמוך מהמבוקש."}
+                          {" "}לא נכללו עמלת מכירה, מס יסף, זיכויים וקיזוז הפסדים ממכירות אחרות.
+                          {Math.abs(known - row.shares) > 0.01 && <> בהיסטוריית הקניות רשומות {units(known)} יחידות ובתיק {units(row.shares)}, ולכן התוצאה עלולה להיות לא מדויקת.</>}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Per-holding table */}
               <button onClick={() => setCpiExpanded(!cpiExpanded)} style={{ width: "100%", padding: "8px", borderRadius: 8, cursor: "pointer", fontSize: 12, background: "rgba(255,255,255,0.02)", border: "1px solid rgba(255,255,255,0.07)", color: "hsl(215, 12%, 52%)", fontWeight: 600, marginBottom: 10 }}>
