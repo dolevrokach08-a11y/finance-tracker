@@ -905,6 +905,30 @@ function getRemainingLots(purchases, sales, symbol) {
   return lots.filter(l => l.remaining > 0.0001);
 }
 
+// The bonds list holds mutual funds, kept apart from the stocks and in units rather than
+// shares. An Israeli fund's units are taxed at 25% of the gain over the index, the same rule
+// as an indexed shekel holding, so it is read as one.
+function bondAsHolding(bond) {
+  return { symbol: bond.symbol || bond.name || '', name: bond.name, shares: Number(bond.units || 0),
+    costBasis: Number(bond.costBasis || 0), currentPrice: Number(bond.currentPrice || 0),
+    currency: bond.currency || 'ILS', purchaseDate: bond.purchaseDate, isCPIIndexed: true, isBond: true };
+}
+
+// A fund's own trades, in the shape getRemainingLots reads. The first purchase is recorded
+// without a unit count of its own, only in its note ("קנייה: 250 × ..."). When the trades do
+// not add up to the units held, there is no telling which lots are left, and the answer is
+// none: the caller then uses the average cost.
+function bondLots(bond, purchases, sales) {
+  const h = bondAsHolding(bond);
+  const mine = t => t.assetType === 'bonds' && (t.assetId != null && bond.id != null
+    ? t.assetId === bond.id : (t.symbol || t.fundName) === h.symbol);
+  const units = t => Number(t.shares || t.units) || Number(/^קנייה: ([\d.]+) ×/.exec(t.note || '')?.[1]) || 0;
+  const read = t => ({ ...t, symbol: h.symbol, shares: units(t), currency: h.currency });
+  const lots = getRemainingLots((purchases || []).filter(mine).map(read), (sales || []).filter(mine).map(read), h.symbol);
+  const known = lots.reduce((sum, l) => sum + l.remaining, 0);
+  return Math.abs(known - h.shares) < 0.001 ? lots : [];
+}
+
 // Section 88: the real gain is the gain less its inflationary part, which is how much the
 // index raised the cost. A falling index raises nothing, and indexing never creates or
 // deepens a loss.
@@ -1184,16 +1208,18 @@ function App() {
 
       // Firebase נטען? אם לא — fallback ל-localStorage (מקור האמת המקומי)
       let holdings  = window.__portfolioHoldings;
+      let bonds     = window.__portfolioBonds;
       let purchases = window.__portfolioPurchases;
       let sales     = window.__portfolioSales;
       let splits    = window.__portfolioSplits;
       let rates     = window.__portfolioRates;
-      if (!holdings || holdings.length === 0) {
+      if (!holdings?.length && !bonds?.length) {
         try {
           const raw = localStorage.getItem('portfolio');
           if (raw) {
             const p = JSON.parse(raw);
             holdings  = p.holdings  || [];
+            bonds     = Array.isArray(p.bonds) ? p.bonds : [];
             purchases = p.purchases || [];
             sales     = p.sales     || [];
             splits    = p.splits    || [];
@@ -1204,6 +1230,7 @@ function App() {
         } catch(e) {}
       }
       holdings  = holdings  || [];
+      bonds     = (bonds || []).filter(b => Number(b.units) > 0);
       purchases = purchases || [];
       sales     = sales     || [];
       splits    = splits    || [];
@@ -1217,9 +1244,12 @@ function App() {
         sales     = window.FTSplits.adjustTrades(sales, splits);
       }
 
-      const priced = holdings
-        .map(h => {
-          const lots = getRemainingLots(purchases, sales, h.symbol);
+      const stockOnly = trades => trades.filter(t => t.assetType !== 'bonds');
+      const priced = [
+        ...holdings.map(h => [h, getRemainingLots(stockOnly(purchases), stockOnly(sales), h.symbol)]),
+        ...bonds.map(b => [bondAsHolding(b), bondLots(b, purchases, sales)]),
+      ]
+        .map(([h, lots]) => {
           const { flatGain, realGain, soldLots, costMissing, lotsFromHistory, adjustmentType, cpiMissing, fxMissing, fxLate, fxSources } =
             calcSimulatedTax(h, lots, cpiMap, fxMap, rates);
           const own = currentFX(h.currency, rates, fxMap);
@@ -1227,7 +1257,7 @@ function App() {
             : Number(h.currentPrice || 0) * Number(h.shares || 0) * own.rate;
           const missing = [...new Set([...(fxMissing || []), ...(own.rate === null ? [h.currency] : [])])];
           const sources = [...(fxSources || []), ...(own.source && own.source !== 'ils' ? [[h.currency, own.source]] : [])];
-          return { symbol: h.symbol, soldLots, costMissing, price: Number(h.currentPrice || 0), shares: Number(h.shares || 0), isCPIIndexed: !!h.isCPIIndexed, currency: h.currency,
+          return { key: (h.isBond ? 'bond:' : '') + h.symbol, isBond: !!h.isBond, symbol: h.symbol, soldLots, costMissing, price: Number(h.currentPrice || 0), shares: Number(h.shares || 0), isCPIIndexed: !!h.isCPIIndexed, currency: h.currency,
             adjustmentType: adjustmentType || 'none',
             flatGain, realGain, cpiMissing, fxLate, totalValueILS: Math.round(totalValueILS), lotsFromHistory,
             fxMissing: missing, fxSources: sources };
@@ -2408,7 +2438,9 @@ function App() {
           <p style={{ fontSize: 12, color: "hsl(215, 12%, 52%)", margin: "0 0 12px", lineHeight: 1.6 }}>
             מחשב את מס רווחי ההון הריאלי בהשוואה לחישוב הפשוט של 25% (כגון אקסלנס). הסימולציה מניחה מכירה של כל התיק במחיר הנוכחי, והפסדים מקוזזים מהרווחים.
             <br/>
-            <span style={{ color: "#5ab85a" }}>● ניירות בש"ח</span> — סמן "מוצמד למדד" <a href="portfolio.html" style={{ color: "hsl(210,70%,65%)" }}>בדף הפורטפוליו</a> כדי לנכות את עליית המדד מהרווח: מניות, קרנות ואג"ח צמודות. אג"ח שאינה צמודה ממוסה ב-15% על כל הרווח, וזה לא מחושב כאן.
+            <span style={{ color: "#5ab85a" }}>● ניירות בש"ח</span> — סמן "מוצמד למדד" <a href="portfolio.html" style={{ color: "hsl(210,70%,65%)" }}>בדף הפורטפוליו</a> כדי לנכות את עליית המדד מהרווח: מניות, קרנות ואג"ח צמודות.
+            <br/>
+            <span style={{ color: "#5ab85a" }}>● קרנות אג"ח</span> — ניירות מרשימת האג"ח מחושבים כקרן נאמנות: 25% על הרווח אחרי עליית המדד, בלי צורך בסימון. אג"ח ישירה שאינה צמודה ממוסה ב-15% על כל הרווח, וזה לא מחושב כאן.
             <br/>
             <span style={{ color: "hsl(210,70%,65%)" }}>● ניירות במט"ח (USD/EUR)</span> — מקבלים אוטומטית הצמדה לשער החליפין לפי סעיף 88 לפקודה, לפי השער היציג של יום הקנייה. אין צורך בסימון.
           </p>
@@ -2464,7 +2496,7 @@ function App() {
 
               {/* From a tax amount back to the sale */}
               {(() => {
-                const row = cpiSim.rows.find(x => x.symbol === sellSymbol);
+                const row = cpiSim.rows.find(x => x.key === sellSymbol);
                 const target = Number(sellTax) || 0;
                 const res = row && target > 0 && !row.costMissing ? sellForTax(row.soldLots, target) : null;
                 const units = n => <bdi dir="ltr">{n.toLocaleString('en-US', { maximumFractionDigits: 4 })}</bdi>;
@@ -2479,7 +2511,7 @@ function App() {
                       נייר ערך
                       <select value={row ? sellSymbol : ''} onChange={e => setSellSymbol(e.target.value)} style={field}>
                         <option value="">בחירה</option>
-                        {cpiSim.rows.map(x => <option key={x.symbol} value={x.symbol}>{x.symbol}</option>)}
+                        {cpiSim.rows.map(x => <option key={x.key} value={x.key}>{x.isBond ? `${x.symbol} (אג"ח)` : x.symbol}</option>)}
                       </select>
                     </label>
                     <label style={line}>
@@ -2501,7 +2533,7 @@ function App() {
                         <R label="מס לפי 25% פשוט" color="var(--product-text)" amount={shekels(res.sale.flatTax)} />
                         <R label="נשאר אחרי מס ריאלי" color="var(--product-text)" amount={shekels(res.sale.proceeds - res.sale.tax)} bold />
                         <div style={{ ...note, fontSize: 11 }}>
-                          {row.lotsFromHistory ? "היחידות שנקנו ראשונות נמכרות ראשונות, ולכן הסכום אינו יחסי לכל ההחזקה." : "אין היסטוריית קניות לנייר הזה, ולכן החישוב לפי עלות ממוצעת."}
+                          {row.lotsFromHistory ? "היחידות שנקנו ראשונות נמכרות ראשונות, ולכן הסכום אינו יחסי לכל ההחזקה." : "אין היסטוריית קניות מלאה לנייר הזה, ולכן החישוב לפי עלות ממוצעת."}
                           {res.whole && res.reached && " מספר היחידות מעוגל כלפי מטה, ולכן המס יכול לצאת מעט נמוך מהמבוקש."}
                           {" "}לא נכללו עמלת מכירה, מס יסף, זיכויים וקיזוז הפסדים ממכירות אחרות.
                           {Math.abs(known - row.shares) > 0.01 && <> בהיסטוריית הקניות רשומות {units(known)} יחידות ובתיק {units(row.shares)}, ולכן התוצאה עלולה להיות לא מדויקת.</>}
@@ -2528,8 +2560,8 @@ function App() {
                     </thead>
                     <tbody>
                       {cpiSim.rows.map(row => (
-                        <tr key={row.symbol} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
-                          <td style={{ padding: "7px 6px", fontWeight: 700, color: "#c8d8f0", textAlign: "center" }}>{row.symbol}</td>
+                        <tr key={row.key} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                          <td style={{ padding: "7px 6px", fontWeight: 700, color: "#c8d8f0", textAlign: "center" }}>{row.symbol}{row.isBond && <span style={{ fontWeight: 400, color: "hsl(215, 12%, 52%)" }}> (אג"ח)</span>}</td>
                           <td style={{ padding: "7px 6px", textAlign: "center", color: "hsl(215, 12%, 52%)" }}>{row.currency}</td>
                           <td style={{ padding: "7px 6px", textAlign: "center" }}>
                             {row.adjustmentType === 'cpi'
@@ -2550,7 +2582,7 @@ function App() {
                   </table>
                   <p style={{ fontSize: 11, color: "#5a5a7a", margin: "10px 0 0", lineHeight: 1.6 }}>
                     * מס במינוס הוא הפסד שמקוזז מרווחים של ניירות אחרים. המדד הוא האחרון שפורסם לפני יום הקנייה (הלמ"ס, 120010), והשער הוא היציג של אותו יום (בנק ישראל). מס יסף לא נכלל. עדכן מחירים בדף הפורטפוליו לפני החישוב.
-                    {cpiSim.rows.some(r => !r.lotsFromHistory) && " חלק מהניירות מחושבים לפי costBasis ממוצע (אין היסטוריית קניות מפורטת)."}
+                    {cpiSim.rows.some(r => !r.lotsFromHistory) && " חלק מהניירות מחושבים לפי costBasis ממוצע (אין היסטוריית קניות מלאה)."}
                   </p>
                 </div>
               )}

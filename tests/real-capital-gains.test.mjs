@@ -29,7 +29,7 @@ const env = {
   },
 };
 const T = new Function(...Object.keys(env), src.slice(from, to) +
-  '; return { publishedCPIKey, parseCBSCPIData, getCPIForDate, getFXForDate, realGain, calcSimulatedTax, totalSimulatedTax, sellUnits, sellForTax, fetchCPIMap, fetchFXMap };')(...Object.values(env));
+  '; return { publishedCPIKey, parseCBSCPIData, getCPIForDate, getFXForDate, realGain, calcSimulatedTax, totalSimulatedTax, sellUnits, sellForTax, bondAsHolding, bondLots, fetchCPIMap, fetchFXMap };')(...Object.values(env));
 
 let failed = 0;
 const check = (label, got, want) => {
@@ -125,6 +125,25 @@ for (const lots of [two, lossFirst, lossLast, mixed.soldLots]) for (let tax = 1;
 }
 check('agrees with trying every number of units', worst, []);
 check('a lot with no cost is reported', run(plain, [lot('2026-01-20', 0, 5, 'ILS')]).costMissing, true);
+
+// ---- bond funds: another list, units instead of shares ----
+const fund = { id: 7, symbol: '5131784', units: 150, costBasis: 104, currentPrice: 115.5, currency: 'ILS', purchaseDate: '2026-02-20' };
+const buys = [
+  // as the first purchase is written: the units only in the note
+  { date: '2026-02-20T12:00:00.000Z', amount: 10000, assetType: 'bonds', assetId: 7, symbol: '5131784', note: 'קנייה: 100 × ILS99.5' },
+  // as added units are written
+  { date: '2026-03-20T12:00:00.000Z', shares: 100, amount: 11000, currency: 'ILS', assetType: 'bonds', assetId: 7, symbol: '5131784' },
+  { date: '2026-03-20', shares: 5, amount: 1, assetType: 'bonds', assetId: 8, symbol: '5131784' },
+  { date: '2026-03-20', shares: 5, amount: 1, assetType: 'stocks', symbol: '5131784' },
+];
+const sold = [{ date: '2026-04-20', units: 50, assetType: 'bonds', assetId: 7, fundName: '5131784' }];
+const lots = T.bondLots(fund, buys, sold);
+check('the units left, oldest sold first, others ignored', lots.map(l => [l.remaining, l.price]), [[50, 100], [100, 110]]);
+r = run(T.bondAsHolding(fund), lots);
+check('taxed over the index: 50 x (115.5 - 105) + 100 x (115.5 - 110), where the index fell', [r2(r.flatGain), r2(r.realGain)], [1325, 1075]);
+check('trades that do not add up to the units held are not used', T.bondLots({ ...fund, units: 151 }, buys, sold), []);
+r = run(T.bondAsHolding(fund), []);
+check('and then the average cost and first date: 150 x (115.5 - 104 x 1.05)', [r2(r.realGain), r.lotsFromHistory], [945, false]);
 
 // ---- fetching ----
 const key = 'cpi_data_v5', now = T.publishedCPIKey(new Date().toISOString().slice(0, 10));
