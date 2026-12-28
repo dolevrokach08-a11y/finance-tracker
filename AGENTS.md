@@ -164,6 +164,7 @@ git config core.hooksPath tools/hooks
 |---|---|
 | `shared/finance-summary.js` | סיכום חודשי בבסיס מזומן (כולל ניכוי כפילויות ומעשר) |
 | `shared/portfolio-twr.js` | TWR |
+| `shared/group-allocation.js` | מאזן הקבוצות מול היעד, כולל החלק המנייתי של פנסיות והשתלמות |
 | `shared/splits.js` | איחוד ופיצול מניות — ממיר עסקאות ישנות ליחידות של היום בלי לשכתב אותן |
 | `shared/accrual-rules.js` | לאיזה חודש שייכת שורה בצבירה — דגלים, תבניות וכללים זכורים לפי בית עסק |
 | `shared/backup.js` | גיבוי ושחזור של כל החשבון |
@@ -317,6 +318,7 @@ node tests/accrual-rules.test.mjs
 node tests/splits.test.mjs
 node tests/ai-finance-context.test.mjs
 node tests/ai-proposals.test.mjs
+node tests/ai-group-allocation.test.mjs
 node tests/sale-tax.test.mjs
 node tests/real-capital-gains.test.mjs
 node tests/couple-gains.test.mjs

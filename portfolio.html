@@ -42,6 +42,7 @@
     <script src="shared/splits.js" defer></script>
     <script src="shared/portfolio-twr.js" defer></script>
     <script src="shared/group-returns.js" defer></script>
+    <script src="shared/group-allocation.js" defer></script>
     <script src="shared/sale-tax.js" defer></script>
     <script src="shared/load-script.js"></script>
     <!-- SheetJS (~900KB) is no longer loaded here: it serves exactly one hidden
@@ -12599,32 +12600,10 @@ ${msg}`, 'warning');
         
         function renderAllocationComparison() {
             const container = document.getElementById('allocation-comparison');
-            // Only the stocks portion of pensions participates in allocation; bonds portion is excluded.
-            const pensionsStocksTotal = (portfolio.pensions || []).reduce((s, p) => {
-                const pct = (p.stocksPercent != null ? p.stocksPercent : 100) / 100;
-                return s + (p.currentValue || 0) * pct;
-            }, 0);
-            const totalValue = getTotalValueILS() + pensionsStocksTotal;
+            // Same numbers the assistant gets — shared/group-allocation.js.
+            const allocation = window.FTAllocation.groupAllocation(portfolio);
 
-            const html = `<div class="allocation-grid">` + portfolio.groups.map(group => {
-                const groupHoldings = portfolio.holdings.filter(h => {
-                    const holdingGroupId = parseInt(h.groupId);
-                    return holdingGroupId === group.id;
-                });
-
-                const holdingsValue = groupHoldings.reduce((sum, h) => {
-                    const value = h.shares * (h.currentPrice || h.costBasis);
-                    return sum + convertToILS(value, h.currency);
-                }, 0);
-
-                const pensionValue = (portfolio.pensions || [])
-                    .reduce((sum, p) => sum + getPensionGroupValue(p, group.id), 0);
-
-                const groupValue = holdingsValue + pensionValue;
-                
-                const actualPercent = totalValue > 0 ? (groupValue / totalValue) * 100 : 0;
-                const diff = actualPercent - group.target;
-                
+            const html = `<div class="allocation-grid">` + allocation.rows.map(({ group, value: groupValue, actualPct: actualPercent, diffPct: diff }) => {
                 let statusClass = '';
                 let statusIcon = '';
                 let statusText = '';
@@ -12692,21 +12671,8 @@ ${msg}`, 'warning');
                 charts.portfolio.destroy();
             }
 
-            const pensionsStocksTotal = (portfolio.pensions || []).reduce((s, p) => {
-                const pct = (p.stocksPercent != null ? p.stocksPercent : 100) / 100;
-                return s + (p.currentValue || 0) * pct;
-            }, 0);
-            const totalValue = getTotalValueILS() + pensionsStocksTotal;
-            const data = portfolio.groups.map(group => {
-                const groupHoldings = portfolio.holdings.filter(h => parseInt(h.groupId) === group.id);
-                const holdingsVal = groupHoldings.reduce((sum, h) => {
-                    const value = h.shares * (h.currentPrice || h.costBasis);
-                    return sum + convertToILS(value, h.currency);
-                }, 0);
-                const pensionVal = (portfolio.pensions || [])
-                    .reduce((sum, p) => sum + getPensionGroupValue(p, group.id), 0);
-                return holdingsVal + pensionVal;
-            });
+            const { total: totalValue, rows } = window.FTAllocation.groupAllocation(portfolio);
+            const data = rows.map(r => r.value);
 
             const groupMeta = portfolio.groups.map((g, i) => {
                 const actual = totalValue > 0 ? (data[i] / totalValue * 100) : 0;
