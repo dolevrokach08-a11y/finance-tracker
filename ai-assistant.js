@@ -885,7 +885,8 @@ class FinancialAIAssistant {
      * - Totals in ILS (stocks, bonds, cash, invested, gain/loss)
      * - Per-holding P/L (absolute + %) in both native and ILS
      * - Per-bond P/L
-     * - Allocation groups: current % vs target %, diff
+     * - Pensions and study funds
+     * - Allocation groups: current % vs target %, as on the summary tab
      * - TWR from the cached computation saved by portfolio.html
      */
     _buildPortfolioAnalytics(p) {
@@ -893,8 +894,6 @@ class FinancialAIAssistant {
         const rates = p.rates || {};
         const holdings = Array.isArray(p.holdings) ? p.holdings : [];
         const bonds = Array.isArray(p.bonds) ? p.bonds : [];
-        const groupMap = {};
-        (Array.isArray(p.groups) ? p.groups : []).forEach(g => { groupMap[g.id] = g.name; });
 
         // Totals
         let stocksValueILS = 0, stocksCostILS = 0;
@@ -921,8 +920,7 @@ class FinancialAIAssistant {
                 plNative: +plNative.toFixed(2),
                 plPct: +plPct.toFixed(2),
                 valueILS: Math.round(valueILS),
-                plILS: Math.round(valueILS - costILS),
-                group: groupMap[h.assetGroupId] || h.assetGroupId || '—'
+                plILS: Math.round(valueILS - costILS)
             };
         });
 
@@ -944,8 +942,7 @@ class FinancialAIAssistant {
                 costBasis: cost,
                 currentPrice: price,
                 valueNative: +valueNative.toFixed(2),
-                plPct: +plPct.toFixed(2),
-                group: groupMap[b.assetGroupId] || b.assetGroupId || '—'
+                plPct: +plPct.toFixed(2)
             };
         });
 
@@ -960,29 +957,23 @@ class FinancialAIAssistant {
         const totalPL          = investedValueILS - investedCostILS;
         const totalPLPct       = investedCostILS > 0 ? (totalPL / investedCostILS) * 100 : 0;
 
-        // Allocation groups: match holdings + bonds by assetGroupId, compare to target
-        const groups = Array.isArray(p.groups) ? p.groups : [];
-        const allocationSummary = groups.map(g => {
-            let valueILS = 0;
-            holdings.forEach(h => {
-                if (h.assetGroupId === g.id) {
-                    valueILS += this._toILS((h.shares || 0) * (h.currentPrice || 0), h.currency || 'ILS', rates);
-                }
-            });
-            bonds.forEach(b => {
-                if (b.assetGroupId === g.id) {
-                    valueILS += this._toILS((b.units || 0) * (b.currentPrice || 0), b.currency || 'ILS', rates);
-                }
-            });
-            const currentPct = investedValueILS > 0 ? (valueILS / investedValueILS) * 100 : 0;
-            return {
-                group: g.name,
-                targetPct: g.target,
-                currentPct: +currentPct.toFixed(2),
-                diffPct: +(currentPct - g.target).toFixed(2),
-                valueILS: Math.round(valueILS)
-            };
-        });
+        // Pensions and study funds: net worth and allocation, never performance.
+        const ils = v => `₪${Math.round(v).toLocaleString()}`;
+        const ownerLabel = { self: 'המשתמש', wife: 'אשתו' };
+        const pensions = Array.isArray(p.pensions) ? p.pensions : [];
+        const pensionsILS = pensions.reduce((s, x) => s + (x.currentValue || 0), 0);
+        const groupName = id => (Array.isArray(p.groups) ? p.groups : []).find(g => g.id === id)?.name || 'ללא קבוצה';
+        const pensionLines = pensions.map(x =>
+            `${x.name} (${ownerLabel[x.owner] || x.owner || '—'}): ${ils(x.currentValue || 0)} | ${x.stocksPercent ?? 100}% מניות | קבוצה: ${groupName(x.groupId)}`);
+
+        // The summary tab's own numbers (shared/group-allocation.js), rounded
+        // the way it rounds them.
+        const allocation = window.FTAllocation ? window.FTAllocation.groupAllocation(p) : null;
+        const allocationLines = allocation ? allocation.rows.map(r =>
+            `${r.group.name}: נוכחי ${r.actualPct.toFixed(1)}% vs יעד ${r.group.target}% (סטייה ${r.diffPct > 0 ? '+' : ''}${r.diffPct.toFixed(1)}%) — ${ils(r.value)}, מזה פנסיות והשתלמות ${ils(r.pensionValue)}`) : [];
+        if (allocation && Math.round(allocation.unassigned) !== 0) {
+            allocationLines.push(`לא משויך לאף קבוצה: ${ils(allocation.unassigned)}`);
+        }
 
         // TWR — read from the cache portfolio.html writes on every overview render
         let twrInfo = null;
@@ -1020,7 +1011,8 @@ class FinancialAIAssistant {
 
         return `
 === ANALYTICS מחושב (סיכום ביצועים) ===
-סה"כ שווי תיק (כולל מזומן): ₪${Math.round(totalValueILS).toLocaleString()}
+סה"כ שווי תיק (כולל מזומן, בלי פנסיות והשתלמות): ₪${Math.round(totalValueILS).toLocaleString()}
+פנסיות וקרנות השתלמות: ${ils(pensionsILS)}  | שווי כולל איתן: ${ils(totalValueILS + pensionsILS)}
 שווי מושקע (מניות+אג"ח): ₪${Math.round(investedValueILS).toLocaleString()}  | עלות: ₪${Math.round(investedCostILS).toLocaleString()}
 רווח/הפסד כולל: ₪${Math.round(totalPL).toLocaleString()} (${totalPLPct.toFixed(2)}%)
 מניות: ₪${Math.round(stocksValueILS).toLocaleString()} (עלות ₪${Math.round(stocksCostILS).toLocaleString()})
@@ -1034,8 +1026,12 @@ ${holdingRows.map(r => `${r.symbol}: ${r.shares} יח' × ${r.currentPrice} ${r.
 -- ביצועים לפי אג"ח --
 ${bondRows.map(r => `${r.symbol}: ${r.units} יח' × ${r.currentPrice} ${r.currency} | P/L: ${r.plPct}%`).join('\n') || '—'}
 
--- הקצאה מול יעד (allocation vs target) --
-${allocationSummary.map(a => `${a.group}: נוכחי ${a.currentPct}% vs יעד ${a.targetPct}% (סטייה ${a.diffPct > 0 ? '+' : ''}${a.diffPct}%) — ₪${a.valueILS.toLocaleString()}`).join('\n') || '—'}
+-- פנסיות וקרנות השתלמות (לא נכללות ברווח/הפסד, ב-TWR וב-MWR) --
+${pensionLines.join('\n') || '—'}
+
+-- מאזן הקבוצות מול היעד, כמו בטאב "סיכום" --
+(כולל מניות ואת החלק המנייתי של הפנסיות וההשתלמות; לא כולל את רשימת האג"ח, מזומן והחלק הלא-מנייתי של הפנסיות)
+${allocationLines.join('\n') || '—'}
 
 -- השוואה למדדי ייחוס --
 ${benchmarksInfo
@@ -1215,7 +1211,8 @@ ${shown.join('\n')}
         const hasFinance = (financeData.transactions && financeData.transactions.length > 0) ||
                            (financeData.fixedIncomes && financeData.fixedIncomes.length > 0);
         const hasPortfolio = (portfolioData.holdings && portfolioData.holdings.length > 0) ||
-                             (portfolioData.bonds && portfolioData.bonds.length > 0);
+                             (portfolioData.bonds && portfolioData.bonds.length > 0) ||
+                             (portfolioData.pensions && portfolioData.pensions.length > 0);
 
         // Two system blocks. The Worker caches the first, so it holds what stays
         // put during a conversation: the instructions and the finance data. The
