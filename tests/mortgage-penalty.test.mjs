@@ -24,8 +24,14 @@ const grab = (a, b) => {
 };
 const src = grab('function pmt(r, n, pv)', 'function totalInterest')
           + grab('function effAnnual(nominal)', 'function renderPenaltyPage');
+// The page reads the clock through `new Date()`; here it reads this one, so the
+// accrual tests give the same answer whatever day they run on.
+let clock = null;
+class PageDate extends Date {
+  constructor(...args) { if (args.length || !clock) super(...args); else super(clock.getTime()); }
+}
 const { pmt, effAnnual, pvFlows, penaltyFlows, accruedSinceCharge, seniorityDiscount } =
-  new Function(src + '\n; return {pmt, effAnnual, pvFlows, penaltyFlows, accruedSinceCharge, seniorityDiscount};')();
+  new Function('Date', src + '\n; return {pmt, effAnnual, pvFlows, penaltyFlows, accruedSinceCharge, seniorityDiscount};')(PageDate);
 
 let failures = 0;
 const ok = (cond, name, got = '') => {
@@ -100,16 +106,33 @@ ok(fee(3000, 0, 38, 4.4, 5.2).taken === 0, 'a 0% tranche carries no fee at all')
 
 // --- accrued interest, on the actual/365 basis the bank's own statements confirm ---
 // The notice fee is a tenth of a percent of principal PLUS this, not of principal alone.
-// Anchored to today's date so the test does not need to stub the clock.
-const today = new Date().getDate();
-if (today <= 28) {
-  ok(accruedSinceCharge(P, RATE, today) === 0, 'nothing has accrued on the charge day itself',
-     String(accruedSinceCharge(P, RATE, today)));
+// Fixed dates, exact day counts. This used to run on today's date and expect "about a
+// month", which failed on the 28th of every month and through most of March.
+const daysAccrued = (y, m, d, payDay, hour = 10) => {
+  clock = new Date(y, m - 1, d, hour);
+  return accruedSinceCharge(P, RATE, payDay) / (P * RATE / 100 / 365);
+};
+for (const [y, m, d, payDay, days, name] of [
+  [2026, 12, 10, 10, 0, 'nothing has accrued on the charge day itself'],
+  [2026, 12, 11, 10, 1, 'one day after the charge is one day'],
+  [2026, 12, 9, 10, 29, 'the day before the charge counts from last month'],
+  [2026, 12, 28, 1, 27, 'the 28th, charged on the 1st'],
+  [2026, 3, 14, 15, 27, 'back across a 28-day February'],
+  [2028, 3, 14, 15, 28, 'back across a leap February'],
+  [2027, 1, 5, 10, 26, 'back across the new year'],
+  [2026, 12, 30, 31, 2, 'a charge day past the 28th is taken as the 28th'],
+  [2026, 12, 12, undefined, 2, 'no charge day given is taken as the 10th'],
+]) {
+  const got = daysAccrued(y, m, d, payDay);
+  ok(near(got, days, 1e-6), name, `${got.toFixed(3)} days, expected ${days}`);
 }
-const dayAfter = today >= 28 ? 1 : today + 1;   // charge day just missed: a full month accrued
+ok(near(daysAccrued(2026, 12, 10, 10, 19), 0, 1e-6), 'and still nothing that evening');
+
+clock = new Date(2026, 11, 9, 10);
+const dayAfter = 10;
 const month = accruedSinceCharge(P, RATE, dayAfter);
-ok(month > P * RATE / 100 * 27 / 365 && month < P * RATE / 100 * 32 / 365,
-   'a whole month back is about a month of interest', month.toFixed(2));
+// 400,000 x 5.5% x 29 / 365
+ok(near(month, 1747.95), 'twenty-nine days in shekels', month.toFixed(2));
 ok(near(accruedSinceCharge(P * 2, RATE, dayAfter), month * 2, 0.01), 'it scales with the balance');
 ok(near(accruedSinceCharge(P, RATE * 2, dayAfter), month * 2, 0.01), 'and with the rate');
 ok(accruedSinceCharge(P, 0, dayAfter) === 0, 'a 0% tranche accrues nothing');
