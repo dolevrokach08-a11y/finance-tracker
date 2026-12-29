@@ -177,6 +177,19 @@ function notSelfEmployedNI(profit, salaryAnnual) {
 const MICRO_EXPENSES = 0.30;
 const MICRO_CEILING = 122833; // yearly revenue, 2026
 const EMPTY_BIZ = { on: false, revenue: 0, expenses: 0, micro: false, notSE: false };
+// Business income is kept per tax year, so changing one year leaves the others as they were.
+// Until 2026-12-29 there was one set for all years (`biz`). It was only ever entered for 2026.
+const LEGACY_BIZ_YEAR = '2026';
+const readBizByYear = (saved) => saved?.bizByYear || (saved?.biz ? { [LEGACY_BIZ_YEAR]: saved.biz } : {});
+const bizForYear = (byYear, year) => ({
+  father: { ...EMPTY_BIZ, ...byYear[year]?.father },
+  mother: { ...EMPTY_BIZ, ...byYear[year]?.mother },
+});
+const patchBizYear = (byYear, year, who, patch) => {
+  const current = bizForYear(byYear, year);
+  return { ...byYear, [year]: { ...current, [who]: { ...current[who], ...patch } } };
+};
+const bizYears = (byYear) => Object.keys(byYear).filter(y => byYear[y]?.father?.on || byYear[y]?.mother?.on).sort();
 // Above the ceiling the flat deduction is not available and typed expenses count again.
 const isMicro = (b) => !!b.micro && (Number(b.revenue) || 0) <= MICRO_CEILING;
 const bizProfit = (b) => {
@@ -1162,11 +1175,11 @@ function App() {
   const [cg, setCg] = useState(saved?.cg ?? 80000);
   const [fRatio, setFRatio] = useState(saved?.fRatio ?? 1.0);
   const [mRatio, setMRatio] = useState(saved?.mRatio ?? 1.0);
-  const [biz, setBiz] = useState({
-    father: { ...EMPTY_BIZ, ...saved?.biz?.father },
-    mother: { ...EMPTY_BIZ, ...saved?.biz?.mother },
-  });
-  const updateBiz = (who, patch) => setBiz(prev => ({ ...prev, [who]: { ...prev[who], ...patch } }));
+  const [bizByYear, setBizByYear] = useState(() => readBizByYear(saved));
+  // The year as selected, not the nearest one with known tax rates, so 2028 is not saved over 2027.
+  const bizYear = String(selectedYear || CURRENT_YEAR);
+  const biz = useMemo(() => bizForYear(bizByYear, bizYear), [bizByYear, bizYear]);
+  const updateBiz = (who, patch) => setBizByYear(prev => patchBizYear(prev, bizYear, who, patch));
   const [det, setDet] = useState(false);
   const [workspace, setWorkspace] = useState('household');
 
@@ -1311,10 +1324,10 @@ function App() {
     if (!window.__saveTaxSettings) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
-      window.__saveTaxSettings({ fM, mM, children, nextId, stl, cg, fRatio, mRatio, biz });
+      window.__saveTaxSettings({ fM, mM, children, nextId, stl, cg, fRatio, mRatio, bizByYear });
     }, 1500);
     return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-  }, [fM, mM, children, nextId, stl, cg, fRatio, mRatio, biz]);
+  }, [fM, mM, children, nextId, stl, cg, fRatio, mRatio, bizByYear]);
 
   // Auto-select best year on load
   useEffect(() => {
@@ -1844,8 +1857,8 @@ function App() {
           {/* Self-employed income */}
           <div className="tax-subpanel tax-self-employed" style={{ marginTop: 10, padding: "12px 14px", background: "rgba(140,80,200,0.08)", borderRadius: 10, border: "1px solid rgba(140,80,200,0.2)" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "#c0a0d8" }}>הכנסה כעצמאי/ת</span>
-              <InfoTip text="סכומים לשנה שלמה, בלי מע״מ. הרווח מתווסף לשכר, ומחושבים עליו מס הכנסה, ביטוח לאומי וביטוח בריאות." />
+              <span style={{ fontSize: 12, fontWeight: 600, color: "#c0a0d8" }}>הכנסה כעצמאי/ת בשנת {bizYear}</span>
+              <InfoTip text="סכומים לשנה שלמה, בלי מע״מ. ההכנסות נשמרות בנפרד לכל שנה, לפי השנה שנבחרה למעלה. הרווח מתווסף לשכר, ומחושבים עליו מס הכנסה, ביטוח לאומי וביטוח בריאות." />
             </div>
             <div className="tax-person-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
               {[['father', '👨 אב', r.f], ['mother', '👩 אם', r.m]].map(([who, lbl, d]) => (
@@ -1892,6 +1905,11 @@ function App() {
                 </div>
               ))}
             </div>
+            {!biz.father.on && !biz.mother.on && bizYears(bizByYear).length > 0 && (
+              <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", marginTop: 10, lineHeight: 1.6 }}>
+                לא הוזנו הכנסות מעסק לשנת {bizYear}. יש נתונים שמורים לשנת {bizYears(bizByYear).join(', ')}.
+              </div>
+            )}
             {(biz.father.on || biz.mother.on) && (
               <div style={{ fontSize: 11, color: "hsl(215, 12%, 52%)", marginTop: 10, lineHeight: 1.6 }}>
                 אם ההכנסה מהעסק כבר נכללת בסכום החודשי למעלה, הורידו אותה משם כדי שלא תיספר פעמיים.
