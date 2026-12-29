@@ -222,7 +222,23 @@
         return out;
     }
 
+    /**
+     * The sales a tax event opened from `sale` may be linked to, newest first:
+     * the same tax year (a yearly refund covers all of it), within 60 days (a
+     * broker's charge can cross New Year), and any already linked.
+     */
+    function linkableSales(sale, sales, checkedIds) {
+        const time = s => new Date(s.date).getTime();
+        const year = s => String(s.date || '').slice(0, 4);
+        const checked = checkedIds || [];
+        return (sales || [])
+            .filter(s => s.id === sale.id || checked.includes(s.id) || year(s) === year(sale)
+                || Math.abs(time(s) - time(sale)) <= 60 * 86400000)
+            .sort((a, b) => time(b) - time(a));
+    }
+
     const api = {
+        linkableSales,
         CURRENCIES,
         saleCurrency, embeddedTax, preTaxProfit, allocationWeights, buildEvent,
         applyToCash, replaceInCash, eventsForSale, allocatedTax, netProfit,
