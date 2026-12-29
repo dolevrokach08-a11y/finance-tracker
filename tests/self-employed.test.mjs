@@ -28,7 +28,7 @@ const body = [
   cut('const SE_OLD', 'function selfEmployedNI('), fn('selfEmployedNI'),
   cut('const NOT_SE', 'function calcTax('),
   cut('const calc = (monthly, isMother', 'const f = calc('),
-  'return { calc, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit, bizCash };',
+  'return { calc, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit, bizCash, readBizByYear, bizForYear, patchBizYear, bizYears };',
 ].join('\n');
 
 const taxParams = {
@@ -38,7 +38,7 @@ const taxParams = {
     { limit: 269280, rate: 0.31 }, { limit: 560280, rate: 0.35 }, { limit: Infinity, rate: 0.47 },
   ],
 };
-const { calc: calcBiz, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit, bizCash } = new Function('taxParams', 'ages', body)(taxParams, []);
+const { calc: calcBiz, selfEmployedNI, notSelfEmployedNI, bizNI, bizProfit, bizCash, readBizByYear, bizForYear, patchBizYear, bizYears } = new Function('taxParams', 'ages', body)(taxParams, []);
 
 // A plain business with this profit; a negative one is a loss.
 const calc = (monthly, isMother, profit = 0) => calcBiz(monthly, isMother,
@@ -142,6 +142,22 @@ check('micro above the ceiling falls back to typed expenses', bizProfit({ on: tr
   check('micro and not self-employed: taxed on 35,000, no contributions', [d.annual, d.biz.ni], [155000, 0]);
   const se = calcBiz(10000, false, { on: true, revenue: 50000, expenses: 0, micro: true });
   check('micro but self-employed: contributions, not deducted again', [se.annual, se.biz.ni > 0], [155000, true]);
+}
+
+// ---- each year on its own ----
+{
+  const old = { father: { on: true, revenue: 8780, expenses: 0, micro: true, notSE: true }, mother: { on: false } };
+  let y = readBizByYear({ fM: 1, biz: old });
+  check('what was saved before years existed belongs to 2026', bizForYear(y, '2026').father, old.father);
+  check('and not to 2025', [bizForYear(y, '2025').father.on, bizYears(y)], [false, ['2026']]);
+  y = patchBizYear(y, '2027', 'father', { on: true, revenue: 50000 });
+  y = patchBizYear(y, '2027', 'father', { micro: true });
+  check('2027 is filled in', bizForYear(y, '2027').father, { on: true, revenue: 50000, expenses: 0, micro: true, notSE: false });
+  check('and 2026 is as it was', bizForYear(y, '2026').father, old.father);
+  const back = readBizByYear(JSON.parse(JSON.stringify({ bizByYear: y, biz: { father: { on: true, revenue: 1 } } })));
+  check('saved and loaded again: both years, not the old field', [bizForYear(back, '2026').father.revenue, bizForYear(back, '2027').father.revenue], [8780, 50000]);
+  check('switching a year off leaves the other', bizYears(patchBizYear(y, '2026', 'father', { on: false })), ['2027']);
+  check('nothing saved', [readBizByYear(null), bizForYear({}, '2026').mother.on], [{}, false]);
 }
 
 if (failed) { console.error(`\n${failed} failed`); process.exit(1); }
