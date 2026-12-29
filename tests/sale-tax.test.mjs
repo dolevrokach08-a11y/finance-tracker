@@ -192,6 +192,20 @@ const ev = (o) => {
   near('group returns: old and new record give the same proceeds', newWay.ils, oldWay.ils);
 }
 
+// ------------------------------------------------ which sales a tax can be linked to
+
+{
+  // A yearly refund: from a November sale, April of the same year is offered.
+  // Across New Year only the 60-day window applies.
+  const s = (id, date) => ({ id, date: date + 'T12:00:00.000Z' });
+  const all = [s(1, '2025-11-01'), s(2, '2025-12-20'), s(3, '2026-04-19'), s(4, '2026-11-20'), s(5, '2026-12-29'), s(6, '2027-01-10'), s(7, '2027-03-01')];
+  const ids = (from, checked) => T.linkableSales(all[from - 1], all, checked).map(x => x.id);
+  check('link: whole tax year plus 60 days, newest first', ids(4), [6, 5, 4, 3]);
+  check('link: early-year sale reaches back 60 days, not further', ids(3), [5, 4, 3]);
+  check('link: a sale already linked stays in the list', ids(4, [1]), [6, 5, 4, 3, 1]);
+  check('link: across New Year', ids(6), [7, 6, 5, 4]);
+}
+
 // ------------------------------------------------ persistence wiring
 
 {

@@ -8133,12 +8133,8 @@ function calculateTWRv3(startDate = null) {
 
         function renderSaleTaxSalesList(checkedIds) {
             const sale = portfolio.sales.find(s => s.id === saleTaxState.saleId);
-            const t0 = new Date(sale.date).getTime();
-            const DAY = 86400000;
-            const nearby = portfolio.sales.filter(s =>
-                s.id === sale.id || checkedIds.includes(s.id) || Math.abs(new Date(s.date).getTime() - t0) <= 60 * DAY);
-            nearby.sort((a, b) => new Date(b.date) - new Date(a.date));
-            document.getElementById('sale-tax-sales-list').innerHTML = nearby.map(s => {
+            const linkable = window.FTSaleTax.linkableSales(sale, portfolio.sales, checkedIds);
+            document.getElementById('sale-tax-sales-list').innerHTML = linkable.map(s => {
                 const sym = getCurrencySymbol(window.FTSaleTax.saleCurrency(s));
                 const pre = window.FTSaleTax.preTaxProfit(s, taxWeightRateFor);
                 return `<label style="display: flex; gap: 8px; align-items: center; font-size: 0.85rem; padding: 3px 0;">
